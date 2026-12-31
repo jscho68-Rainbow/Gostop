@@ -1,0 +1,11 @@
+{
+  "name": "matgo-engine",
+  "version": "1.0.0",
+  "description": "2-player Korean Matgo rules engine and automated tests",
+  "type": "module",
+  "scripts": {
+    "test": "node --test",
+    "start": "node server.js",
+    "build": "node tools/build.mjs"
+  }
+}
