@@ -111,7 +111,7 @@ function renderCapturedZoneHtml(capturedIds) {
           const rowLen = isSecondRow ? row2Count : row1Count;
           const denom = Math.max(1, rowLen - 1);
           return (
-            `<div class="cap-card" style="--row:${row};--i:${colIdx};--denom:${denom}" title="${escapeHtml(describeCard(id))}">` +
+            `<div class="cap-card" data-card-id="${id}" style="--row:${row};--i:${colIdx};--denom:${denom}" title="${escapeHtml(describeCard(id))}">` +
             cardSvg(id) +
             `</div>`
           );
@@ -172,10 +172,11 @@ function splitTablePiles(piles) {
 function renderTablePileHtml(pile, highlightMonths) {
   const allCards = [...pile.cards, ...pile.bonusCards];
   const isTarget = highlightMonths.has(pile.month);
+  const denom = Math.max(1, allCards.length - 1);
   const cardsHtml = allCards
     .map(
       (id, idx) =>
-        `<div class="table-pile-card" style="--i:${idx}" title="${escapeHtml(describeCard(id))}">${cardSvg(id)}</div>`,
+        `<div class="table-pile-card" data-card-id="${id}" style="--i:${idx}" title="${escapeHtml(describeCard(id))}">${cardSvg(id)}</div>`,
     )
     .join('');
 
@@ -186,7 +187,7 @@ function renderTablePileHtml(pile, highlightMonths) {
   }
 
   return (
-    `<div class="table-pile${isTarget ? ' is-match-target' : ''}" data-pile-month="${pile.month}" style="--pile-size:${allCards.length}">` +
+    `<div class="table-pile${isTarget ? ' is-match-target' : ''}" data-pile-month="${pile.month}" style="--pile-size:${allCards.length};--pile-denom:${denom}">` +
     cardsHtml +
     badgeHtml +
     `</div>`
@@ -244,6 +245,23 @@ function soundButtonHtml(enabled, verbose = false) {
   );
 }
 
+function speedButtonHtml(speed, verbose = false) {
+  const isFast = speed === 'fast';
+  const fastClass = isFast ? ' is-fast' : '';
+  const label = verbose
+    ? isFast
+      ? '속도 빠름'
+      : '속도 보통'
+    : isFast
+      ? '빠름'
+      : '보통';
+  return (
+    `<button type="button" class="ctrl-btn ctrl-btn--speed${fastClass}" data-toggle-speed="1" ` +
+    `aria-pressed="${isFast}" aria-label="${isFast ? '연출 속도 보통으로 변경' : '연출 속도 빠름으로 변경'}" title="${isFast ? '연출 속도: 빠름' : '연출 속도: 보통'}">` +
+    `${label}</button>`
+  );
+}
+
 function autoLabel(on) {
   return on ? '자동 ON' : '자동';
 }
@@ -272,6 +290,10 @@ export function createView(handlers) {
 
   // Delegated click handling
   el.startOverlay.addEventListener('click', (e) => {
+    if (e.target.closest('[data-toggle-speed]')) {
+      handlers.onToggleSpeed();
+      return;
+    }
     if (e.target.closest('[data-toggle-sound]')) {
       handlers.onToggleSound();
       return;
@@ -317,6 +339,10 @@ export function createView(handlers) {
   });
 
   el.oppInfo.addEventListener('click', (e) => {
+    if (e.target.closest('[data-toggle-speed]')) {
+      handlers.onToggleSpeed();
+      return;
+    }
     if (e.target.closest('[data-toggle-sound]')) {
       handlers.onToggleSound();
       return;
@@ -428,10 +454,31 @@ export function createView(handlers) {
     }
   }
 
+  function updateSpeedButtons(speed) {
+    const isFast = speed === 'fast';
+    const startBtn = el.startOverlay.querySelector('[data-toggle-speed]');
+    if (startBtn) {
+      startBtn.classList.toggle('is-fast', isFast);
+      startBtn.setAttribute('aria-pressed', String(isFast));
+      startBtn.setAttribute('aria-label', isFast ? '연출 속도 보통으로 변경' : '연출 속도 빠름으로 변경');
+      startBtn.title = isFast ? '연출 속도: 빠름' : '연출 속도: 보통';
+      startBtn.textContent = isFast ? '속도 빠름' : '속도 보통';
+    }
+    const gameBtn = el.oppInfo.querySelector('[data-toggle-speed]');
+    if (gameBtn) {
+      gameBtn.classList.toggle('is-fast', isFast);
+      gameBtn.setAttribute('aria-pressed', String(isFast));
+      gameBtn.setAttribute('aria-label', isFast ? '연출 속도 보통으로 변경' : '연출 속도 빠름으로 변경');
+      gameBtn.title = isFast ? '연출 속도: 빠름' : '연출 속도: 보통';
+      gameBtn.textContent = isFast ? '빠름' : '보통';
+    }
+  }
+
   function setInputLocked(locked) {
     if (locked) {
       el.modalLayer.classList.add('hidden');
       el.modalLayer.innerHTML = '';
+      el.myHand.classList.remove('has-match');
       for (const btn of el.myHand.querySelectorAll('[data-card-id]')) {
         btn.disabled = true;
       }
@@ -495,7 +542,7 @@ export function createView(handlers) {
       : `<button type="button" class="btn-primary start-cta" data-start-game="1">게임 시작</button>`;
 
     el.startOverlay.innerHTML =
-      `<div class="start-top-bar">${soundButtonHtml(appModel.soundEnabled, true)}</div>` +
+      `<div class="start-top-bar">${speedButtonHtml(appModel.animSpeed, true)}${soundButtonHtml(appModel.soundEnabled, true)}</div>` +
       moonLogoSvg() +
       `<h1 class="start-title">달빛 맞고</h1>` +
       `<p class="start-sub">밤하늘 아래 컴퓨터와 겨루는 한 판 맞고</p>` +
@@ -559,6 +606,7 @@ export function createView(handlers) {
       `<span class="opp-hand-icon">${cardBackSvg()}</span>` +
       `<span>${opp.hand.length}장</span>` +
       `</span>` +
+      speedButtonHtml(appModel.animSpeed, false) +
       soundButtonHtml(appModel.soundEnabled, false) +
       `<button type="button" class="ctrl-btn ctrl-btn--ghost" data-restart-menu="1" title="처음 화면">메뉴</button>` +
       `</div>`;
@@ -660,18 +708,24 @@ export function createView(handlers) {
     );
 
     if (sortedHand.length === 0) {
+      el.myHand.classList.remove('has-match');
       el.myHand.innerHTML = `<div class="hand-empty-msg">${me.freeFlipTurns > 0 ? '손패 없음 — 뒤집기만 버튼을 누르세요' : '남은 손패가 없습니다'}</div>`;
     } else {
-      el.myHand.innerHTML = sortedHand
+      let hasAnyMatch = false;
+      const cardsHtml = sortedHand
         .map((id) => {
           const card = getCard(id);
-          const isMatch = card.month !== null && tableMonths.has(card.month);
+          const isMatch = canHumanAct && card.month !== null && tableMonths.has(card.month);
+          if (isMatch) hasAnyMatch = true;
           const isBonus = card.isBonus;
           const canShake = canHumanAct && shakableCards.has(id);
           const classes = ['hand-card-btn'];
           if (isMatch) classes.push('is-match');
           if (isBonus) classes.push('is-bonus');
 
+          const markerHtml = isMatch
+            ? `<span class="hand-match-marker" aria-hidden="true">★</span>`
+            : '';
           const tagHtml = canShake
             ? `<span class="hand-card-tag">흔들</span>`
             : '';
@@ -679,11 +733,14 @@ export function createView(handlers) {
           return (
             `<button type="button" class="${classes.join(' ')}" data-card-id="${id}"${canHumanAct ? '' : ' disabled'} title="${escapeHtml(describeCard(id))}">` +
             cardSvg(id) +
+            markerHtml +
             tagHtml +
             `</button>`
           );
         })
         .join('');
+      el.myHand.classList.toggle('has-match', canHumanAct && hasAnyMatch);
+      el.myHand.innerHTML = cardsHtml;
     }
 
     // 7. Modals
@@ -1037,6 +1094,7 @@ export function createView(handlers) {
     render: renderGame,
     showToast,
     updateSoundButtons,
+    updateSpeedButtons,
     setInputLocked,
   };
 }

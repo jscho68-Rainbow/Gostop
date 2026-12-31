@@ -5,6 +5,7 @@ export const STORE_VERSION = 1;
 export const STARTING_NYANG = 100000;
 
 const VALID_LEVELS = new Set([1, 2, 3]);
+const VALID_SPEEDS = new Set(['normal', 'fast']);
 const VALID_PHASES = new Set(['play', 'chooseMatch', 'goStop', 'ended']);
 const VALID_PENDING_KINDS = new Set(['play', 'bomb', 'flip']);
 const MAX_SETTLED_IDS = 30;
@@ -37,6 +38,7 @@ export function createDefaultData() {
     nextFirstPlayer: 0,
     nextStakeMultiplier: 1,
     soundEnabled: true,
+    animSpeed: 'normal',
     stats: {
       byLevel: {
         1: { wins: 0, losses: 0, draws: 0 },
@@ -243,6 +245,8 @@ export function validateSavedData(raw) {
     settledRoundIds = raw.settledRoundIds.slice(-MAX_SETTLED_IDS);
   }
 
+  const animSpeed = VALID_SPEEDS.has(raw.animSpeed) ? raw.animSpeed : 'normal';
+
   return {
     version: STORE_VERSION,
     nyang: [Math.floor(raw.nyang[0]), Math.floor(raw.nyang[1])],
@@ -250,6 +254,7 @@ export function validateSavedData(raw) {
     nextFirstPlayer: raw.nextFirstPlayer,
     nextStakeMultiplier: raw.nextStakeMultiplier,
     soundEnabled: raw.soundEnabled,
+    animSpeed,
     stats: {
       byLevel,
       currentStreak: raw.stats.currentStreak,
@@ -356,6 +361,13 @@ export function createStore(storage) {
 
   function setSoundEnabled(enabled) {
     data.soundEnabled = Boolean(enabled);
+    save();
+    return getData();
+  }
+
+  function setAnimSpeed(speed) {
+    if (!VALID_SPEEDS.has(speed)) return getData();
+    data.animSpeed = speed;
     save();
     return getData();
   }
@@ -503,9 +515,11 @@ export function createStore(storage) {
   function resetAllRecords() {
     const keepSound = data.soundEnabled;
     const keepLevel = data.selectedLevel;
+    const keepSpeed = data.animSpeed;
     data = createDefaultData();
     data.soundEnabled = keepSound;
     data.selectedLevel = keepLevel;
+    data.animSpeed = keepSpeed;
     save();
     return getData();
   }
@@ -519,6 +533,7 @@ export function createStore(storage) {
     getData,
     setSelectedLevel,
     setSoundEnabled,
+    setAnimSpeed,
     hasInProgressGame,
     getActiveGame,
     prepareNewGameNyang,

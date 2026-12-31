@@ -1,8 +1,9 @@
 import { getCard } from '../cards.js';
 import { cardBackSvg, cardSvg } from './art.js';
 
-export const NORMAL_TURN_MAX_MS = 1000;
-export const SPECIAL_TURN_MAX_MS = 1800;
+export const FAST_SPEED_SCALE = 0.45;
+export const NORMAL_TURN_MAX_MS = 2400;
+export const SPECIAL_TURN_MAX_MS = 4000;
 export const DEAL_MAX_MS = 1000;
 
 export const CALLOUT_STYLES = Object.freeze({
@@ -34,6 +35,15 @@ const SPECIAL_EVENT_TYPES = new Set([
   'gameEnded',
 ]);
 
+export function normalizeSpeed(speed) {
+  return speed === 'fast' ? 'fast' : 'normal';
+}
+
+export function getTurnCapMs(isSpecial, speed = 'normal') {
+  const base = isSpecial ? SPECIAL_TURN_MAX_MS : NORMAL_TURN_MAX_MS;
+  return normalizeSpeed(speed) === 'fast' ? Math.round(base * FAST_SPEED_SCALE) : base;
+}
+
 function getCardCaptureGroup(cardId) {
   try {
     const card = getCard(cardId);
@@ -63,7 +73,7 @@ function scaleStepsToCap(steps, capMs) {
   const ratio = capMs / total;
   for (const step of steps) {
     if (step.durationMs > 0) {
-      step.durationMs = Math.max(20, Math.floor(step.durationMs * ratio));
+      step.durationMs = Math.max(15, Math.floor(step.durationMs * ratio));
     }
   }
 
@@ -85,15 +95,41 @@ function scaleStepsToCap(steps, capMs) {
   return total;
 }
 
+function applySpeedScaling(steps, isSpecial, speed) {
+  const normalizedSpeed = normalizeSpeed(speed);
+  const normalCapMs = isSpecial ? SPECIAL_TURN_MAX_MS : NORMAL_TURN_MAX_MS;
+  let totalDurationMs = scaleStepsToCap(steps, normalCapMs);
+
+  if (normalizedSpeed === 'fast' && totalDurationMs > 0) {
+    const fastCapMs = getTurnCapMs(isSpecial, 'fast');
+    for (const step of steps) {
+      if (step.durationMs > 0) {
+        step.durationMs = Math.max(15, Math.round(step.durationMs * FAST_SPEED_SCALE));
+      }
+    }
+    totalDurationMs = scaleStepsToCap(steps, fastCapMs);
+  }
+
+  return totalDurationMs;
+}
+
+function collectCaptureCards(ev) {
+  const cards = Array.isArray(ev?.cards) ? ev.cards : [];
+  const bonus = Array.isArray(ev?.bonusCards) ? ev.bonusCards : [];
+  return [...cards, ...bonus];
+}
+
 /**
  * Pure function: converts engine `events` into an ordered list of visual/audio steps.
- * Guarantees order:
- *   hand play / shake / bomb -> deck flip(s) -> table place / capture / special -> pi steal -> go/stop/bak -> scoreUpdate
- * Guarantees total duration:
- *   <= 1000ms for normal turns, <= 1800ms for special turns.
- * When `reducedMotion` is true, omits card movement/flip steps and screen shake.
+ * Guarantees readable capture order:
+ *   hand play / shake / bomb -> hand matchHold (if matched) ->
+ *   deck flip(s) -> flip/chooseMatch matchHold (if matched) ->
+ *   capture (all captured cards fly together) -> pi steal -> callouts -> scoreUpdate
+ * Guarantees total duration within caps for both `normal` and `fast` (x0.45) speeds.
+ * When `reducedMotion` is true, omits all card movement/flip/hold steps and screen shake.
  */
-export function buildAnimationPlan(events, { reducedMotion = false } = {}) {
+export function buildAnimationPlan(events, { reducedMotion = false, speed = 'normal' } = {}) {
+  const normalizedSpeed = normalizeSpeed(speed);
   const list = Array.isArray(events) ? events : [];
   if (list.length === 0) {
     return {
@@ -101,343 +137,571 @@ export function buildAnimationPlan(events, { reducedMotion = false } = {}) {
       totalDurationMs: 0,
       isSpecial: false,
       reducedMotion: Boolean(reducedMotion),
+      speed: normalizedSpeed,
     };
   }
 
   let isSpecial = false;
-  for (const ev of list) {
-    if (ev && SPECIAL_EVENT_TYPES.has(ev.type)) {
-      isSpecial = true;
-      break;
-    }
-  }
-
-  const handPhase = [];
-  const flipPhase = [];
-  const resolvePhase = [];
-  const stealPhase = [];
-  const endPhase = [];
+  let shakeEvent = null;
+  let playCardEvent = null;
+  let playBonusEvent = null;
+  let bombEvent = null;
+  const flipBonusEvents = [];
+  let flipCardEvent = null;
+  const captureEvents = [];
+  let jjokEvent = null;
+  let tdadakEvent = null;
+  let ppukEvent = null;
+  let ssaksseuriEvent = null;
+  const stealPiEvents = [];
+  const endEvents = [];
 
   for (const ev of list) {
     if (!ev || typeof ev.type !== 'string') continue;
+    if (SPECIAL_EVENT_TYPES.has(ev.type)) {
+      isSpecial = true;
+    }
 
     switch (ev.type) {
       case 'shake':
-        handPhase.push({
-          type: 'callout',
-          kind: 'shake',
-          player: ev.player,
-          text: `${ev.month}월 흔들기!`,
-          sound: 'shake',
-          screenShake: false,
-          durationMs: reducedMotion ? 220 : 250,
-        });
+        shakeEvent = ev;
         break;
-
       case 'playCard':
-        if (!reducedMotion) {
-          handPhase.push({
-            type: 'playCard',
-            player: ev.player,
-            cardId: ev.cardId,
-            month: getCardMonthSafe(ev.cardId),
-            sound: 'playCard',
-            durationMs: 210,
-          });
-        }
+        playCardEvent = ev;
         break;
-
       case 'playBonus':
-        if (!reducedMotion) {
-          handPhase.push({
-            type: 'playBonus',
-            player: ev.player,
-            cardId: ev.cardId,
-            drawnCard: ev.drawnCard ?? null,
-            sound: 'playCard',
-            durationMs: 230,
-          });
-        }
+        playBonusEvent = ev;
         break;
-
       case 'bomb':
-        if (reducedMotion) {
-          handPhase.push({
-            type: 'callout',
-            kind: 'bomb',
-            player: ev.player,
-            text: `${ev.month}월 폭탄!`,
-            sound: 'bomb',
-            screenShake: false,
-            durationMs: 240,
-          });
-        } else {
-          handPhase.push({
-            type: 'bomb',
-            kind: 'bomb',
-            player: ev.player,
-            month: ev.month,
-            cards: Array.isArray(ev.cards) ? ev.cards.slice() : [],
-            text: `${ev.month}월 폭탄!`,
-            sound: 'bomb',
-            screenShake: true,
-            durationMs: 320,
-          });
-        }
+        bombEvent = ev;
         break;
-
       case 'flipBonus':
-        if (!reducedMotion) {
-          flipPhase.push({
-            type: 'flipBonus',
-            player: ev.player,
-            cardId: ev.cardId,
-            sound: 'flip',
-            durationMs: 180,
-          });
-        }
+        flipBonusEvents.push(ev);
         break;
-
       case 'flipCard':
-        if (!reducedMotion) {
-          flipPhase.push({
-            type: 'flipCard',
-            player: ev.player,
-            cardId: ev.cardId,
-            month: getCardMonthSafe(ev.cardId),
-            sound: 'flip',
-            durationMs: 240,
-          });
-        }
+        flipCardEvent = ev;
         break;
-
-      case 'place':
-        if (!reducedMotion) {
-          resolvePhase.push({
-            type: 'place',
-            player: ev.player,
-            month: ev.month,
-            cardId: ev.cardId,
-            sound: null,
-            durationMs: 55,
-          });
-        }
-        break;
-
       case 'capture':
-        if (!reducedMotion) {
-          const allCaptured = [
-            ...(Array.isArray(ev.cards) ? ev.cards : []),
-            ...(Array.isArray(ev.bonusCards) ? ev.bonusCards : []),
-          ];
-          resolvePhase.push({
-            type: 'capture',
-            player: ev.player,
-            month: ev.month,
-            cards: allCaptured,
-            sound: 'capture',
-            durationMs: 220,
-          });
-        }
+        captureEvents.push(ev);
         break;
-
       case 'jjok':
-        resolvePhase.push({
-          type: 'callout',
-          kind: 'jjok',
-          player: ev.player,
-          text: '쪽!',
-          sound: 'jjok',
-          screenShake: false,
-          durationMs: reducedMotion ? 220 : 210,
-        });
-        if (!reducedMotion) {
-          resolvePhase.push({
-            type: 'capture',
-            player: ev.player,
-            month: ev.month,
-            cards: Array.isArray(ev.cards) ? ev.cards.slice() : [],
-            sound: 'capture',
-            durationMs: 210,
-          });
-        }
+        jjokEvent = ev;
         break;
-
       case 'tdadak':
-        resolvePhase.push({
-          type: 'callout',
-          kind: 'tdadak',
-          player: ev.player,
-          text: '따닥!',
-          sound: 'tdadak',
-          screenShake: false,
-          durationMs: reducedMotion ? 220 : 220,
-        });
-        if (!reducedMotion) {
-          resolvePhase.push({
-            type: 'capture',
-            player: ev.player,
-            month: ev.month,
-            cards: Array.isArray(ev.cards) ? ev.cards.slice() : [],
-            sound: 'capture',
-            durationMs: 210,
-          });
-        }
+        tdadakEvent = ev;
         break;
-
       case 'ppuk':
-        resolvePhase.push({
-          type: 'callout',
-          kind: 'ppuk',
-          player: ev.player,
-          text: ev.ppukCount >= 3 ? '3뻑!' : '뻑!',
-          sound: 'ppuk',
-          screenShake: false,
-          durationMs: reducedMotion ? 260 : 320,
-        });
+        ppukEvent = ev;
         break;
-
       case 'ssaksseuri':
-        resolvePhase.push({
-          type: 'callout',
-          kind: 'ssaksseuri',
-          player: ev.player,
-          text: '싹쓸이!',
-          sound: 'ssaksseuri',
-          screenShake: false,
-          durationMs: reducedMotion ? 240 : 280,
-        });
+        ssaksseuriEvent = ev;
         break;
-
       case 'stealPi':
-        if (!reducedMotion) {
-          stealPhase.push({
-            type: 'stealPi',
-            from: ev.from,
-            to: ev.to,
-            reason: ev.reason,
-            cards: Array.isArray(ev.cards) ? ev.cards.slice() : [],
-            sound: 'stealPi',
-            durationMs: 240,
-          });
-        }
+        stealPiEvents.push(ev);
         break;
-
       case 'go':
-        endPhase.push({
-          type: 'callout',
-          kind: 'go',
-          player: ev.player,
-          text: `${ev.goCount}고!`,
-          sound: 'go',
-          screenShake: false,
-          durationMs: reducedMotion ? 240 : 320,
-        });
-        break;
-
       case 'stop':
-        endPhase.push({
-          type: 'callout',
-          kind: 'stop',
-          player: ev.player,
-          text: '스톱!',
-          sound: 'stop',
-          screenShake: false,
-          durationMs: reducedMotion ? 240 : 300,
-        });
+      case 'gameEnded':
+        endEvents.push(ev);
         break;
-
-      case 'gameEnded': {
-        const res = ev.result;
-        if (res && res.reason === 'chongtong') {
-          endPhase.push({
-            type: 'callout',
-            kind: 'chongtong',
-            player: res.winner,
-            text: '총통!',
-            sound: 'stop',
-            screenShake: false,
-            durationMs: reducedMotion ? 240 : 300,
-          });
-        }
-        if (res && Array.isArray(res.multipliers)) {
-          const hasPibak = res.multipliers.some((m) => m.type === 'pibak');
-          const hasGwangbak = res.multipliers.some((m) => m.type === 'gwangbak');
-          if (hasPibak) {
-            endPhase.push({
-              type: 'callout',
-              kind: 'pibak',
-              player: res.winner,
-              text: '피박!',
-              sound: 'bak',
-              screenShake: false,
-              durationMs: reducedMotion ? 220 : 260,
-            });
-          }
-          if (hasGwangbak) {
-            endPhase.push({
-              type: 'callout',
-              kind: 'gwangbak',
-              player: res.winner,
-              text: '광박!',
-              sound: 'bak',
-              screenShake: false,
-              durationMs: reducedMotion ? 220 : 260,
-            });
-          }
-        }
-        break;
-      }
-
       default:
         break;
     }
   }
 
-  const steps = [
-    ...handPhase,
-    ...flipPhase,
-    ...resolvePhase,
-    ...stealPhase,
-    ...endPhase,
-  ];
+  const steps = [];
 
-  // For reducedMotion, attach a subtle primary sound cue on scoreUpdate if no callout played a sound
+  // Identify which capture/special belongs to hand play, bomb, flip, or chooseMatch resolution
+  const handCardId = playCardEvent?.cardId ?? null;
+  const handMonth = handCardId ? getCardMonthSafe(handCardId) : null;
+  const flipCardId = flipCardEvent?.cardId ?? null;
+
+  const handCapture = handCardId
+    ? captureEvents.find((ev) => Array.isArray(ev.cards) && ev.cards.includes(handCardId)) || null
+    : null;
+  const bombCapture = bombEvent
+    ? captureEvents.find((ev) => ev.month === bombEvent.month) || null
+    : null;
+  const flipCapture = flipCardId
+    ? captureEvents.find(
+        (ev) =>
+          Array.isArray(ev.cards) &&
+          ev.cards.includes(flipCardId) &&
+          ev !== handCapture &&
+          ev !== bombCapture,
+      ) || null
+    : null;
+
+  const handMatched = Boolean(
+    playCardEvent &&
+      (handCapture ||
+        (ppukEvent && ppukEvent.month === handMonth) ||
+        (tdadakEvent && tdadakEvent.month === handMonth)),
+  );
+  const flipMatched = Boolean(
+    flipCardEvent && (flipCapture || jjokEvent || tdadakEvent || ppukEvent),
+  );
+  const hasTwoNormalHolds = Boolean(handCapture && flipCapture);
+
+  // 1. Hand phase: shake / playCard / playBonus / bomb
+  if (shakeEvent) {
+    if (reducedMotion) {
+      steps.push({
+        type: 'callout',
+        kind: 'shake',
+        player: shakeEvent.player,
+        month: shakeEvent.month,
+        text: `${shakeEvent.month}월 흔들기!`,
+        sound: 'shake',
+        screenShake: false,
+        durationMs: 220,
+      });
+    } else {
+      steps.push({
+        type: 'shake',
+        kind: 'shake',
+        player: shakeEvent.player,
+        month: shakeEvent.month,
+        cards: Array.isArray(shakeEvent.cards) ? shakeEvent.cards.slice() : [],
+        text: `${shakeEvent.month}월 흔들기!`,
+        sound: 'shake',
+        screenShake: false,
+        durationMs: 560,
+      });
+    }
+  }
+
+  if (playCardEvent && !reducedMotion) {
+    steps.push({
+      type: 'playCard',
+      player: playCardEvent.player,
+      cardId: handCardId,
+      month: handMonth,
+      matched: handMatched,
+      sound: 'playCard',
+      durationMs: handMatched ? 480 : flipMatched ? 440 : 420,
+    });
+  }
+
+  if (playBonusEvent && !reducedMotion) {
+    steps.push({
+      type: 'playBonus',
+      player: playBonusEvent.player,
+      cardId: playBonusEvent.cardId,
+      drawnCard: playBonusEvent.drawnCard ?? null,
+      sound: 'playCard',
+      durationMs: 360,
+    });
+  }
+
+  if (bombEvent) {
+    if (reducedMotion) {
+      steps.push({
+        type: 'callout',
+        kind: 'bomb',
+        player: bombEvent.player,
+        month: bombEvent.month,
+        text: `${bombEvent.month}월 폭탄!`,
+        sound: 'bomb',
+        screenShake: false,
+        durationMs: 240,
+      });
+    } else {
+      steps.push({
+        type: 'bomb',
+        kind: 'bomb',
+        player: bombEvent.player,
+        month: bombEvent.month,
+        cards: Array.isArray(bombEvent.cards) ? bombEvent.cards.slice() : [],
+        text: `${bombEvent.month}월 폭탄!`,
+        sound: 'bomb',
+        screenShake: true,
+        durationMs: 620,
+      });
+    }
+  }
+
+  // 2. Hand match glow + hold
+  if (!reducedMotion) {
+    if (handCapture) {
+      const allCards = collectCaptureCards(handCapture);
+      steps.push({
+        type: 'matchHold',
+        source: 'hand',
+        player: handCapture.player,
+        month: handCapture.month,
+        cards: allCards,
+        floorCards: allCards.filter((id) => id !== handCardId),
+        entries: [{ month: handCapture.month, cards: allCards }],
+        specialFx: null,
+        sound: null,
+        durationMs: hasTwoNormalHolds ? 450 : 500,
+      });
+    } else if (playCardEvent && ppukEvent && ppukEvent.month === handMonth) {
+      const floorCards = (Array.isArray(ppukEvent.cards) ? ppukEvent.cards : []).filter(
+        (id) => id !== handCardId && id !== flipCardId,
+      );
+      const holdCards = [handCardId, ...floorCards];
+      steps.push({
+        type: 'matchHold',
+        source: 'hand',
+        player: playCardEvent.player,
+        month: handMonth,
+        cards: holdCards,
+        floorCards,
+        entries: [{ month: handMonth, cards: holdCards }],
+        specialFx: null,
+        sound: null,
+        durationMs: 380,
+      });
+    } else if (playCardEvent && tdadakEvent && tdadakEvent.month === handMonth) {
+      const floorCards = (Array.isArray(tdadakEvent.cards) ? tdadakEvent.cards : []).filter(
+        (id) => id !== handCardId && id !== flipCardId,
+      );
+      const holdCards = [handCardId, ...floorCards];
+      steps.push({
+        type: 'matchHold',
+        source: 'hand',
+        player: playCardEvent.player,
+        month: handMonth,
+        cards: holdCards,
+        floorCards,
+        entries: [{ month: handMonth, cards: holdCards }],
+        specialFx: null,
+        sound: null,
+        durationMs: 360,
+      });
+    } else if (bombCapture) {
+      const allCards = collectCaptureCards(bombCapture);
+      const bombSet = new Set(Array.isArray(bombEvent.cards) ? bombEvent.cards : []);
+      steps.push({
+        type: 'matchHold',
+        source: 'bomb',
+        player: bombCapture.player,
+        month: bombCapture.month,
+        cards: allCards,
+        floorCards: allCards.filter((id) => !bombSet.has(id)),
+        entries: [{ month: bombCapture.month, cards: allCards }],
+        specialFx: null,
+        sound: null,
+        durationMs: 400,
+      });
+    }
+  }
+
+  // 3. Deck flip phase
+  if (!reducedMotion) {
+    for (const ev of flipBonusEvents) {
+      steps.push({
+        type: 'flipBonus',
+        player: ev.player,
+        cardId: ev.cardId,
+        sound: 'flip',
+        durationMs: 280,
+      });
+    }
+
+    if (flipCardEvent) {
+      steps.push({
+        type: 'flipCard',
+        player: flipCardEvent.player,
+        cardId: flipCardId,
+        month: getCardMonthSafe(flipCardId),
+        matched: flipMatched,
+        sound: 'flip',
+        landSound: 'playCard',
+        durationMs: flipMatched ? 440 : 420,
+      });
+    }
+  }
+
+  // 4. Flip / ChooseMatch glow + hold
+  const remainingCaptures = captureEvents.filter(
+    (ev) => ev !== handCapture && ev !== bombCapture && ev !== flipCapture,
+  );
+
+  if (!reducedMotion) {
+    if (flipCapture) {
+      const allCards = collectCaptureCards(flipCapture);
+      steps.push({
+        type: 'matchHold',
+        source: 'flip',
+        player: flipCapture.player,
+        month: flipCapture.month,
+        cards: allCards,
+        floorCards: allCards.filter((id) => id !== flipCardId),
+        entries: [{ month: flipCapture.month, cards: allCards }],
+        specialFx: null,
+        sound: null,
+        durationMs: hasTwoNormalHolds ? 450 : 500,
+      });
+    } else if (jjokEvent) {
+      const allCards = Array.isArray(jjokEvent.cards) ? jjokEvent.cards.slice() : [];
+      steps.push({
+        type: 'matchHold',
+        source: 'flip',
+        player: jjokEvent.player,
+        month: jjokEvent.month,
+        cards: allCards,
+        floorCards: allCards.filter((id) => id !== flipCardId),
+        entries: [{ month: jjokEvent.month, cards: allCards }],
+        specialFx: 'jjok',
+        sound: null,
+        durationMs: 480,
+      });
+    } else if (tdadakEvent) {
+      const allCards = Array.isArray(tdadakEvent.cards) ? tdadakEvent.cards.slice() : [];
+      steps.push({
+        type: 'matchHold',
+        source: 'flip',
+        player: tdadakEvent.player,
+        month: tdadakEvent.month,
+        cards: allCards,
+        floorCards: allCards.filter((id) => id !== handCardId && id !== flipCardId),
+        entries: [{ month: tdadakEvent.month, cards: allCards }],
+        specialFx: 'tdadak',
+        sound: null,
+        durationMs: 460,
+      });
+    } else if (remainingCaptures.length > 0) {
+      const entries = remainingCaptures.map((ev) => ({
+        month: ev.month,
+        cards: collectCaptureCards(ev),
+      }));
+      const allCards = entries.flatMap((e) => e.cards);
+      steps.push({
+        type: 'matchHold',
+        source: 'chooseMatch',
+        player: remainingCaptures[0].player,
+        month: remainingCaptures[0].month,
+        cards: allCards,
+        floorCards: allCards,
+        entries,
+        specialFx: null,
+        sound: null,
+        durationMs: 480,
+      });
+    }
+  }
+
+  // 5. Combined capture step (all captured cards fly together to captured area)
+  if (!reducedMotion) {
+    const captureEntries = [];
+    let capturePlayer = null;
+
+    for (const ev of captureEvents) {
+      capturePlayer = ev.player;
+      captureEntries.push({ month: ev.month, cards: collectCaptureCards(ev) });
+    }
+    if (jjokEvent) {
+      capturePlayer = jjokEvent.player;
+      captureEntries.push({
+        month: jjokEvent.month,
+        cards: Array.isArray(jjokEvent.cards) ? jjokEvent.cards.slice() : [],
+      });
+    }
+    if (tdadakEvent) {
+      capturePlayer = tdadakEvent.player;
+      captureEntries.push({
+        month: tdadakEvent.month,
+        cards: Array.isArray(tdadakEvent.cards) ? tdadakEvent.cards.slice() : [],
+      });
+    }
+
+    if (captureEntries.length > 0) {
+      const allCaptured = captureEntries.flatMap((e) => e.cards);
+      const months = Array.from(new Set(captureEntries.map((e) => e.month).filter((m) => m !== null)));
+      steps.push({
+        type: 'capture',
+        player: capturePlayer,
+        month: months[0] ?? null,
+        months,
+        cards: allCaptured,
+        entries: captureEntries,
+        sound: 'capture',
+        durationMs: hasTwoNormalHolds ? 460 : 480,
+      });
+    }
+  }
+
+  // 6. Pi steal phase
+  if (!reducedMotion) {
+    for (const ev of stealPiEvents) {
+      steps.push({
+        type: 'stealPi',
+        from: ev.from,
+        to: ev.to,
+        reason: ev.reason,
+        cards: Array.isArray(ev.cards) ? ev.cards.slice() : [],
+        sound: 'stealPi',
+        durationMs: 320,
+      });
+    }
+  }
+
+  // 7. Callouts phase (specials + go/stop/chongtong/bak)
+  if (ppukEvent) {
+    steps.push({
+      type: 'callout',
+      kind: 'ppuk',
+      player: ppukEvent.player,
+      month: ppukEvent.month,
+      cards: Array.isArray(ppukEvent.cards) ? ppukEvent.cards.slice() : [],
+      wobble: !reducedMotion,
+      text: ppukEvent.ppukCount >= 3 ? '3뻑!' : '뻑!',
+      sound: 'ppuk',
+      screenShake: false,
+      durationMs: reducedMotion ? 260 : 540,
+    });
+  }
+
+  if (jjokEvent) {
+    steps.push({
+      type: 'callout',
+      kind: 'jjok',
+      player: jjokEvent.player,
+      month: jjokEvent.month,
+      text: '쪽!',
+      sound: 'jjok',
+      screenShake: false,
+      durationMs: reducedMotion ? 220 : 380,
+    });
+  }
+
+  if (tdadakEvent) {
+    steps.push({
+      type: 'callout',
+      kind: 'tdadak',
+      player: tdadakEvent.player,
+      month: tdadakEvent.month,
+      text: '따닥!',
+      sound: 'tdadak',
+      screenShake: false,
+      durationMs: reducedMotion ? 220 : 400,
+    });
+  }
+
+  if (ssaksseuriEvent) {
+    steps.push({
+      type: 'callout',
+      kind: 'ssaksseuri',
+      player: ssaksseuriEvent.player,
+      text: '싹쓸이!',
+      sound: 'ssaksseuri',
+      screenShake: false,
+      durationMs: reducedMotion ? 240 : 420,
+    });
+  }
+
+  for (const ev of endEvents) {
+    if (ev.type === 'go') {
+      steps.push({
+        type: 'callout',
+        kind: 'go',
+        player: ev.player,
+        text: `${ev.goCount}고!`,
+        sound: 'go',
+        screenShake: false,
+        durationMs: reducedMotion ? 240 : 440,
+      });
+    } else if (ev.type === 'stop') {
+      steps.push({
+        type: 'callout',
+        kind: 'stop',
+        player: ev.player,
+        text: '스톱!',
+        sound: 'stop',
+        screenShake: false,
+        durationMs: reducedMotion ? 240 : 420,
+      });
+    } else if (ev.type === 'gameEnded') {
+      const res = ev.result;
+      if (res && res.reason === 'chongtong') {
+        steps.push({
+          type: 'callout',
+          kind: 'chongtong',
+          player: res.winner,
+          text: '총통!',
+          sound: 'stop',
+          screenShake: false,
+          durationMs: reducedMotion ? 240 : 420,
+        });
+      }
+      if (res && Array.isArray(res.multipliers)) {
+        const hasPibak = res.multipliers.some((m) => m.type === 'pibak');
+        const hasGwangbak = res.multipliers.some((m) => m.type === 'gwangbak');
+        if (hasPibak) {
+          steps.push({
+            type: 'callout',
+            kind: 'pibak',
+            player: res.winner,
+            text: '피박!',
+            sound: 'bak',
+            screenShake: false,
+            durationMs: reducedMotion ? 220 : 380,
+          });
+        }
+        if (hasGwangbak) {
+          steps.push({
+            type: 'callout',
+            kind: 'gwangbak',
+            player: res.winner,
+            text: '광박!',
+            sound: 'bak',
+            screenShake: false,
+            durationMs: reducedMotion ? 220 : 380,
+          });
+        }
+      }
+    }
+  }
+
+  // 8. Score update step
   let reducedSound = null;
   if (reducedMotion && steps.length === 0) {
-    if (list.some((e) => e.type === 'stealPi')) reducedSound = 'stealPi';
-    else if (list.some((e) => e.type === 'capture')) reducedSound = 'capture';
-    else if (list.some((e) => e.type === 'playCard' || e.type === 'playBonus')) reducedSound = 'playCard';
-    else if (list.some((e) => e.type === 'flipCard')) reducedSound = 'flip';
+    if (stealPiEvents.length > 0) reducedSound = 'stealPi';
+    else if (captureEvents.length > 0) reducedSound = 'capture';
+    else if (playCardEvent || playBonusEvent) reducedSound = 'playCard';
+    else if (flipCardEvent) reducedSound = 'flip';
+  }
+
+  const hasVisualSteps = steps.length > 0;
+  let scoreMs = 0;
+  if (!reducedMotion && hasVisualSteps) {
+    if (hasTwoNormalHolds) scoreMs = 120;
+    else if (handCapture || flipCapture || remainingCaptures.length > 0) scoreMs = 140;
+    else scoreMs = 100;
   }
 
   steps.push({
     type: 'scoreUpdate',
     sound: reducedSound,
-    durationMs: reducedMotion ? 0 : 70,
+    durationMs: scoreMs,
   });
 
-  const capMs = isSpecial ? SPECIAL_TURN_MAX_MS : NORMAL_TURN_MAX_MS;
-  const totalDurationMs = scaleStepsToCap(steps, capMs);
+  const totalDurationMs = applySpeedScaling(steps, isSpecial, normalizedSpeed);
 
   return {
     steps,
     totalDurationMs,
     isSpecial,
     reducedMotion: Boolean(reducedMotion),
+    speed: normalizedSpeed,
   };
 }
 
 /**
  * Pure function: builds the short dealing animation plan (<= 1000ms).
- * Omitted when reducedMotion is true.
+ * Omitted when reducedMotion is true. Supports `speed: 'normal' | 'fast'`.
  */
-export function buildDealPlan({ reducedMotion = false } = {}) {
+export function buildDealPlan({ reducedMotion = false, speed = 'normal' } = {}) {
+  const normalizedSpeed = normalizeSpeed(speed);
   if (reducedMotion) {
     return {
       steps: [],
       totalDurationMs: 0,
       reducedMotion: true,
+      speed: normalizedSpeed,
     };
   }
 
@@ -450,18 +714,26 @@ export function buildDealPlan({ reducedMotion = false } = {}) {
     { type: 'dealBurst', target: 'table', count: 4, sound: 'deal', durationMs: 110 },
   ];
 
-  const totalDurationMs = scaleStepsToCap(steps, DEAL_MAX_MS);
+  if (normalizedSpeed === 'fast') {
+    for (const step of steps) {
+      step.durationMs = Math.max(20, Math.round(step.durationMs * FAST_SPEED_SCALE));
+    }
+  }
+
+  const capMs = normalizedSpeed === 'fast' ? Math.round(DEAL_MAX_MS * FAST_SPEED_SCALE) : DEAL_MAX_MS;
+  const totalDurationMs = scaleStepsToCap(steps, capMs);
   return {
     steps,
     totalDurationMs,
     reducedMotion: false,
+    speed: normalizedSpeed,
   };
 }
 
 /**
  * DOM Animation Runner.
  * - Uses setTimeout + watchdog so hidden tabs or missing Web Animations never hang gameplay.
- * - cancel() immediately removes all floating cards, callouts, shake classes, and timers.
+ * - cancel() immediately removes all floating cards, callouts, glow/wobble/shake classes, and timers.
  */
 export function createAnimator({ appEl, fxLayerEl, calloutLayerEl, sound }) {
   let runSeq = 0;
@@ -503,9 +775,14 @@ export function createAnimator({ appEl, fxLayerEl, calloutLayerEl, sound }) {
     if (calloutLayerEl) calloutLayerEl.innerHTML = '';
     if (appEl) {
       appEl.classList.remove('is-shaking');
-      const hiddenEls = appEl.querySelectorAll('.is-anim-hidden');
-      for (const el of hiddenEls) {
+      for (const el of appEl.querySelectorAll('.is-anim-hidden')) {
         el.classList.remove('is-anim-hidden');
+      }
+      for (const el of appEl.querySelectorAll('.is-match-glow')) {
+        el.classList.remove('is-match-glow');
+      }
+      for (const el of appEl.querySelectorAll('.is-ppuk-wobble')) {
+        el.classList.remove('is-ppuk-wobble');
       }
     }
   }
@@ -552,6 +829,19 @@ export function createAnimator({ appEl, fxLayerEl, calloutLayerEl, sound }) {
     }
   }
 
+  function readPileOffsetPx() {
+    try {
+      if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function' && appEl) {
+        const raw = window.getComputedStyle(appEl).getPropertyValue('--pile-offset').trim();
+        const parsed = Number.parseFloat(raw);
+        if (Number.isFinite(parsed) && parsed > 0) return parsed;
+      }
+    } catch {
+      // Fallback below
+    }
+    return 16;
+  }
+
   function capturePositions() {
     if (!appEl) return null;
     let rootRect;
@@ -561,6 +851,16 @@ export function createAnimator({ appEl, fxLayerEl, calloutLayerEl, sound }) {
       return null;
     }
 
+    const deckRect =
+      relRect(appEl.querySelector('#table-deck .deck-stack'), rootRect) ||
+      relRect(appEl.querySelector('#table-deck'), rootRect);
+    const firstTableCard = relRect(appEl.querySelector('#table-zone .table-pile-card'), rootRect);
+    const tableCardSize = firstTableCard
+      ? { w: firstTableCard.w, h: firstTableCard.h }
+      : deckRect && deckRect.w >= 28 && deckRect.w <= 64
+        ? { w: deckRect.w, h: deckRect.h }
+        : { w: 40, h: 62 };
+
     const pos = {
       root: { w: rootRect.width, h: rootRect.height },
       myHandCards: new Map(),
@@ -568,15 +868,19 @@ export function createAnimator({ appEl, fxLayerEl, calloutLayerEl, sound }) {
       oppHand:
         relRect(appEl.querySelector('.opp-hand-pill'), rootRect) ||
         relRect(appEl.querySelector('#opp-info'), rootRect),
-      deck:
-        relRect(appEl.querySelector('#table-deck .deck-stack'), rootRect) ||
-        relRect(appEl.querySelector('#table-deck'), rootRect),
+      deck: deckRect,
       tableCenter: relRect(appEl.querySelector('.table-mat'), rootRect),
+      tableCardSize,
+      pileOffsetX: readPileOffsetPx(),
       tablePiles: new Map(),
+      tablePileCards: new Map(),
+      tablePileCardIds: new Map(),
+      tablePileFirstCard: new Map(),
       captured: {
         0: {},
         1: {},
       },
+      capturedCards: new Map(),
     };
 
     for (const btn of appEl.querySelectorAll('#my-hand [data-card-id]')) {
@@ -587,7 +891,22 @@ export function createAnimator({ appEl, fxLayerEl, calloutLayerEl, sound }) {
     for (const pileEl of appEl.querySelectorAll('#table-zone [data-pile-month]')) {
       const m = Number(pileEl.dataset.pileMonth);
       const r = relRect(pileEl, rootRect);
-      if (r && Number.isInteger(m)) pos.tablePiles.set(m, r);
+      if (r && Number.isInteger(m)) {
+        pos.tablePiles.set(m, r);
+        const cardIds = [];
+        for (const cardEl of pileEl.querySelectorAll('.table-pile-card[data-card-id]')) {
+          const cid = cardEl.dataset.cardId;
+          const cr = relRect(cardEl, rootRect);
+          if (cid && cr) {
+            cardIds.push(cid);
+            pos.tablePileCards.set(cid, cr);
+            if (!pos.tablePileFirstCard.has(m)) {
+              pos.tablePileFirstCard.set(m, cr);
+            }
+          }
+        }
+        pos.tablePileCardIds.set(m, cardIds);
+      }
     }
 
     for (const group of ['gwang', 'yeol', 'tti', 'pi']) {
@@ -597,6 +916,12 @@ export function createAnimator({ appEl, fxLayerEl, calloutLayerEl, sound }) {
       pos.captured[1][group] =
         relRect(appEl.querySelector(`#opp-captured [data-cap-group="${group}"]`), rootRect) ||
         relRect(appEl.querySelector('#opp-captured'), rootRect);
+    }
+
+    for (const capEl of appEl.querySelectorAll('#my-captured .cap-card[data-card-id], #opp-captured .cap-card[data-card-id]')) {
+      const cid = capEl.dataset.cardId;
+      const cr = relRect(capEl, rootRect);
+      if (cid && cr) pos.capturedCards.set(cid, cr);
     }
 
     return pos;
@@ -620,32 +945,280 @@ export function createAnimator({ appEl, fxLayerEl, calloutLayerEl, sound }) {
   function getFallbackRect(positions) {
     const w = positions?.root?.w || 360;
     const h = positions?.root?.h || 640;
-    return { x: w / 2 - 22, y: h / 2 - 34, w: 44, h: 68, cx: w / 2, cy: h / 2 };
+    return { x: w / 2 - 20, y: h / 2 - 31, w: 40, h: 62, cx: w / 2, cy: h / 2 };
   }
 
-  function getTableTargetRect(positions, month, offsetIdx = 0) {
-    const pileRect = month !== null ? positions?.tablePiles?.get(month) : null;
-    if (pileRect) {
-      return {
-        cx: pileRect.cx + offsetIdx * 6,
-        cy: pileRect.cy,
-        w: Math.min(48, Math.max(36, pileRect.w)),
-        h: Math.min(74, Math.max(56, pileRect.h)),
+  function rectsOverlap(a, b, pad = 4) {
+    if (!a || !b) return false;
+    return !(
+      a.cx + a.w / 2 + pad < b.cx - b.w / 2 ||
+      a.cx - a.w / 2 - pad > b.cx + b.w / 2 ||
+      a.cy + a.h / 2 + pad < b.cy - b.h / 2 ||
+      a.cy - a.h / 2 - pad > b.cy + b.h / 2
+    );
+  }
+
+  function getTableLandingRect(positions, month, runtimeState) {
+    const cardW = positions?.tableCardSize?.w || 40;
+    const cardH = positions?.tableCardSize?.h || 62;
+    const offsetX = positions?.pileOffsetX || 16;
+    const mat = positions?.tableCenter || getFallbackRect(positions);
+    const minCx = mat.x + cardW / 2 + 4;
+    const maxCx = mat.x + mat.w - cardW / 2 - 4;
+    const minCy = mat.y + cardH / 2 + 4;
+    const maxCy = mat.y + mat.h - cardH / 2 - 4;
+    const clampCx = (cx) => Math.min(maxCx, Math.max(minCx, cx));
+    const clampCy = (cy) => Math.min(maxCy, Math.max(minCy, cy));
+
+    const landedList = month !== null ? runtimeState.landedByMonth.get(month) || [] : [];
+
+    // 1. Existing floor pile in DOM for this month
+    const firstCard = month !== null ? positions?.tablePileFirstCard?.get(month) : null;
+    if (firstCard) {
+      const existingCount = (positions?.tablePileCardIds?.get(month) || []).length || 1;
+      const slotIdx = existingCount + landedList.length;
+      let cx = firstCard.cx + slotIdx * offsetX;
+      let cy = firstCard.cy;
+      if (cx > maxCx) {
+        cx = Math.max(minCx, firstCard.cx - Math.min(slotIdx, 2) * offsetX);
+        cy = clampCy(firstCard.cy + 4);
+      }
+      return { cx, cy, w: firstCard.w, h: firstCard.h };
+    }
+
+    // 2. Virtual pile started earlier in this same turn (e.g. jjok)
+    const virtualBase = month !== null ? runtimeState.virtualBaseByMonth.get(month) : null;
+    if (virtualBase) {
+      const slotIdx = landedList.length;
+      let cx = virtualBase.cx + slotIdx * offsetX;
+      let cy = virtualBase.cy;
+      if (cx > maxCx) {
+        cx = Math.max(minCx, virtualBase.cx - Math.min(slotIdx, 2) * offsetX);
+        cy = clampCy(virtualBase.cy + 4);
+      }
+      return { cx, cy, w: virtualBase.w, h: virtualBase.h };
+    }
+
+    // 3. New open spot on the green mat (avoids deck & existing piles where possible)
+    const obstacles = [];
+    if (positions?.deck) obstacles.push(positions.deck);
+    if (positions?.tablePiles) {
+      for (const r of positions.tablePiles.values()) obstacles.push(r);
+    }
+    for (const r of runtimeState.virtualBaseByMonth.values()) obstacles.push(r);
+
+    const rx = Math.max(36, (mat.w - cardW) * 0.34);
+    const ry = Math.max(28, (mat.h - cardH) * 0.32);
+    const baseAngle = ((month || 1) * 53) * (Math.PI / 180);
+
+    let chosen = null;
+    for (let attempt = 0; attempt < 12; attempt += 1) {
+      const angle = baseAngle + attempt * (Math.PI / 6);
+      const cand = {
+        cx: clampCx(mat.cx + Math.cos(angle) * rx),
+        cy: clampCy(mat.cy + Math.sin(angle) * ry),
+        w: cardW,
+        h: cardH,
+      };
+      if (!obstacles.some((obs) => rectsOverlap(cand, obs, 4))) {
+        chosen = cand;
+        break;
+      }
+    }
+
+    if (!chosen) {
+      chosen = {
+        cx: clampCx(mat.cx + Math.cos(baseAngle) * rx),
+        cy: clampCy(mat.cy + Math.sin(baseAngle) * ry),
+        w: cardW,
+        h: cardH,
       };
     }
-    const mat = positions?.tableCenter || getFallbackRect(positions);
-    const angle = ((month || 1) * 47 + offsetIdx * 30) * (Math.PI / 180);
-    const rx = Math.min(82, (mat.w || 260) * 0.28);
-    const ry = Math.min(54, (mat.h || 200) * 0.24);
-    return {
-      cx: mat.cx + Math.cos(angle) * rx,
-      cy: mat.cy + Math.sin(angle) * ry,
-      w: 42,
-      h: 65,
-    };
+
+    if (month !== null) {
+      runtimeState.virtualBaseByMonth.set(month, chosen);
+    }
+    return chosen;
   }
 
-  function spawnFlyingCard({ svgHtml, from, to, durationMs, delayMs = 0, cardW = 44, cardH = 68, stay = false }) {
+  function spawnImpactRing(at, { strong = false, speed = 'normal' } = {}) {
+    if (!fxLayerEl || !at) return;
+    const scale = speed === 'fast' ? FAST_SPEED_SCALE : 1;
+    const size = strong ? 54 : 40;
+    const dur = Math.max(100, Math.round((strong ? 280 : 210) * scale));
+    const el = document.createElement('div');
+    el.className = strong ? 'fx-impact-ring fx-impact-ring--match' : 'fx-impact-ring';
+    el.style.width = `${size}px`;
+    el.style.height = `${size}px`;
+    el.style.left = `${at.cx - size / 2}px`;
+    el.style.top = `${at.cy - size / 2}px`;
+    fxLayerEl.appendChild(el);
+
+    safeAnimate(
+      el,
+      [
+        { transform: 'scale(0.35)', opacity: strong ? 0.95 : 0.78 },
+        { transform: `scale(${strong ? 1.85 : 1.45})`, opacity: 0 },
+      ],
+      { duration: dur, easing: 'cubic-bezier(0.16, 0.85, 0.35, 1)', fill: 'forwards' },
+    );
+
+    addTimer(() => {
+      if (el.parentNode) el.parentNode.removeChild(el);
+    }, dur + 30);
+  }
+
+  function spawnMatchFlash(at, { speed = 'normal' } = {}) {
+    if (!fxLayerEl || !at) return;
+    const scale = speed === 'fast' ? FAST_SPEED_SCALE : 1;
+    const size = 76;
+    const dur = Math.max(110, Math.round(270 * scale));
+    const el = document.createElement('div');
+    el.className = 'fx-match-flash';
+    el.style.width = `${size}px`;
+    el.style.height = `${size}px`;
+    el.style.left = `${at.cx - size / 2}px`;
+    el.style.top = `${at.cy - size / 2}px`;
+    fxLayerEl.appendChild(el);
+
+    safeAnimate(
+      el,
+      [
+        { transform: 'scale(0.3)', opacity: 0.98 },
+        { transform: 'scale(1.15)', opacity: 0.75, offset: 0.35 },
+        { transform: 'scale(1.65)', opacity: 0 },
+      ],
+      { duration: dur, easing: 'ease-out', fill: 'forwards' },
+    );
+
+    addTimer(() => {
+      if (el.parentNode) el.parentNode.removeChild(el);
+    }, dur + 30);
+  }
+
+  function spawnBombBurst(at, { speed = 'normal' } = {}) {
+    if (!fxLayerEl || !at) return;
+    const scale = speed === 'fast' ? FAST_SPEED_SCALE : 1;
+    const dur = Math.max(160, Math.round(420 * scale));
+
+    const flash = document.createElement('div');
+    flash.className = 'fx-bomb-flash';
+    flash.style.width = '110px';
+    flash.style.height = '110px';
+    flash.style.left = `${at.cx - 55}px`;
+    flash.style.top = `${at.cy - 55}px`;
+    fxLayerEl.appendChild(flash);
+
+    safeAnimate(
+      flash,
+      [
+        { transform: 'scale(0.25)', opacity: 1 },
+        { transform: 'scale(1.35)', opacity: 0.7, offset: 0.35 },
+        { transform: 'scale(2.1)', opacity: 0 },
+      ],
+      { duration: dur, easing: 'cubic-bezier(0.16, 0.85, 0.3, 1)', fill: 'forwards' },
+    );
+
+    for (let i = 0; i < 2; i += 1) {
+      const ring = document.createElement('div');
+      ring.className = i === 0 ? 'fx-bomb-ring' : 'fx-bomb-ring fx-bomb-ring--outer';
+      const size = i === 0 ? 72 : 96;
+      ring.style.width = `${size}px`;
+      ring.style.height = `${size}px`;
+      ring.style.left = `${at.cx - size / 2}px`;
+      ring.style.top = `${at.cy - size / 2}px`;
+      fxLayerEl.appendChild(ring);
+
+      const delay = i * Math.round(55 * scale);
+      safeAnimate(
+        ring,
+        [
+          { transform: 'scale(0.28)', opacity: 0.98 },
+          { transform: `scale(${i === 0 ? 2.2 : 2.55})`, opacity: 0 },
+        ],
+        {
+          duration: dur,
+          delay,
+          easing: 'cubic-bezier(0.15, 0.82, 0.25, 1)',
+          fill: 'forwards',
+        },
+      );
+
+      addTimer(() => {
+        if (ring.parentNode) ring.parentNode.removeChild(ring);
+      }, dur + delay + 40);
+    }
+
+    addTimer(() => {
+      if (flash.parentNode) flash.parentNode.removeChild(flash);
+    }, dur + 40);
+  }
+
+  function spawnSparkles(at, { kind = 'jjok', durationMs = 460 } = {}) {
+    if (!fxLayerEl || !at) return;
+    const count = kind === 'tdadak' ? 10 : 8;
+    const variantClass = kind === 'tdadak' ? 'fx-sparkle--tdadak' : 'fx-sparkle--jjok';
+
+    for (let i = 0; i < count; i += 1) {
+      const angle = (i / count) * Math.PI * 2 + (i % 2) * 0.22;
+      const radius = (i % 2 === 0 ? 34 : 46) + (kind === 'tdadak' ? 6 : 0);
+      const tx = Math.cos(angle) * radius;
+      const ty = Math.sin(angle) * radius;
+      const size = i % 2 === 0 ? 14 : 11;
+      const delay = (i % 4) * Math.min(35, Math.floor(durationMs * 0.08));
+      const dur = Math.max(140, durationMs - delay);
+
+      const sp = document.createElement('div');
+      sp.className = `fx-sparkle ${variantClass}`;
+      sp.style.width = `${size}px`;
+      sp.style.height = `${size}px`;
+      sp.style.left = `${at.cx - size / 2}px`;
+      sp.style.top = `${at.cy - size / 2}px`;
+      fxLayerEl.appendChild(sp);
+
+      safeAnimate(
+        sp,
+        [
+          { transform: 'translate3d(0px, 0px, 0) scale(0.2) rotate(0deg)', opacity: 0 },
+          {
+            transform: `translate3d(${tx * 0.65}px, ${ty * 0.65}px, 0) scale(1.25) rotate(95deg)`,
+            opacity: 1,
+            offset: 0.38,
+          },
+          {
+            transform: `translate3d(${tx}px, ${ty}px, 0) scale(0.4) rotate(190deg)`,
+            opacity: 0,
+          },
+        ],
+        {
+          duration: dur,
+          delay,
+          easing: 'cubic-bezier(0.2, 0.85, 0.3, 1)',
+          fill: 'forwards',
+        },
+      );
+
+      addTimer(() => {
+        if (sp.parentNode) sp.parentNode.removeChild(sp);
+      }, dur + delay + 35);
+    }
+  }
+
+  function spawnArcCard({
+    svgHtml,
+    from,
+    to,
+    durationMs,
+    delayMs = 0,
+    cardW = 40,
+    cardH = 62,
+    stay = false,
+    slap = false,
+    matched = false,
+    highArc = false,
+    shrinkEnd = false,
+    zIndex = 2,
+  }) {
     if (!fxLayerEl || !from || !to) return null;
     const el = document.createElement('div');
     el.className = 'fx-card';
@@ -653,39 +1226,132 @@ export function createAnimator({ appEl, fxLayerEl, calloutLayerEl, sound }) {
     el.style.height = `${cardH}px`;
     el.style.left = `${from.cx - cardW / 2}px`;
     el.style.top = `${from.cy - cardH / 2}px`;
-    el.innerHTML = svgHtml;
+    el.style.zIndex = String(zIndex);
+
+    const inner = document.createElement('div');
+    inner.className = 'fx-card-inner';
+    inner.innerHTML = svgHtml;
+    el.appendChild(inner);
     fxLayerEl.appendChild(el);
 
     const dx = to.cx - from.cx;
     const dy = to.cy - from.cy;
+    const arcLift = highArc ? 62 : matched ? 28 : 20;
+    const peakScale = highArc ? 1.34 : matched ? 1.22 : 1.13;
+    const tiltDeg = highArc ? (dx >= 0 ? -12 : 12) : dx >= 0 ? -5 : 5;
+    const endScale = shrinkEnd ? 0.72 : 1;
 
-    safeAnimate(
-      el,
-      [
-        { transform: 'translate3d(0px, 0px, 0) scale(0.92)', opacity: 0.96 },
-        { transform: `translate3d(${dx * 0.5}px, ${dy * 0.5 - 10}px, 0) scale(1.08)`, opacity: 1, offset: 0.55 },
-        { transform: `translate3d(${dx}px, ${dy}px, 0) scale(1)`, opacity: 1 },
-      ],
-      {
-        duration: Math.max(40, durationMs),
+    if (slap) {
+      safeAnimate(
+        el,
+        [
+          { transform: 'translate3d(0px, 0px, 0) scale(0.94) rotate(0deg)', opacity: 0.96 },
+          {
+            transform: `translate3d(${dx * 0.48}px, ${dy * 0.48 - arcLift}px, 0) scale(${peakScale}) rotate(${tiltDeg}deg)`,
+            opacity: 1,
+            offset: 0.46,
+          },
+          {
+            transform: `translate3d(${dx}px, ${dy}px, 0) scale(1.02) rotate(0deg)`,
+            opacity: 1,
+            offset: 0.73,
+          },
+          { transform: `translate3d(${dx}px, ${dy}px, 0) scale(${endScale}) rotate(0deg)`, opacity: 1 },
+        ],
+        {
+          duration: Math.max(50, durationMs),
+          delay: delayMs,
+          easing: 'cubic-bezier(0.24, 0.78, 0.28, 1)',
+          fill: 'forwards',
+        },
+      );
+
+      const slapKeyframes = matched || highArc
+        ? [
+            { transform: 'scale(1, 1) translateY(0px)' },
+            { transform: 'scale(1, 1) translateY(0px)', offset: 0.70 },
+            { transform: 'scale(1.16, 0.84) translateY(1px)', offset: 0.74 },
+            { transform: 'scale(0.94, 1.08) translateY(-5px)', offset: 0.85 },
+            { transform: 'scale(1.03, 0.98) translateY(0px)', offset: 0.94 },
+            { transform: 'scale(1, 1) translateY(0px)' },
+          ]
+        : [
+            { transform: 'scale(1, 1) translateY(0px)' },
+            { transform: 'scale(1, 1) translateY(0px)', offset: 0.71 },
+            { transform: 'scale(1.09, 0.90) translateY(1px)', offset: 0.75 },
+            { transform: 'scale(0.97, 1.04) translateY(-3px)', offset: 0.86 },
+            { transform: 'scale(1.01, 0.99) translateY(0px)', offset: 0.94 },
+            { transform: 'scale(1, 1) translateY(0px)' },
+          ];
+
+      safeAnimate(inner, slapKeyframes, {
+        duration: Math.max(50, durationMs),
         delay: delayMs,
-        easing: 'cubic-bezier(0.22, 0.85, 0.3, 1)',
+        easing: 'ease-out',
         fill: 'forwards',
-      },
-    );
+      });
+    } else {
+      safeAnimate(
+        el,
+        [
+          { transform: 'translate3d(0px, 0px, 0) scale(0.96)', opacity: 0.98 },
+          {
+            transform: `translate3d(${dx * 0.5}px, ${dy * 0.5 - 16}px, 0) scale(1.08)`,
+            opacity: 1,
+            offset: 0.5,
+          },
+          { transform: `translate3d(${dx}px, ${dy}px, 0) scale(${endScale})`, opacity: 1 },
+        ],
+        {
+          duration: Math.max(45, durationMs),
+          delay: delayMs,
+          easing: 'cubic-bezier(0.22, 0.85, 0.3, 1)',
+          fill: 'forwards',
+        },
+      );
+    }
 
     if (!stay) {
       addTimer(() => {
         if (el.parentNode) el.parentNode.removeChild(el);
       }, durationMs + delayMs + 40);
     }
-    return el;
+
+    return { el, innerEl: inner };
   }
 
-  function spawnFlipCard({ cardId, from, to, durationMs, stay = false }) {
+  function spawnStaticLandedCard({ svgHtml, at, cardW = 40, cardH = 62, zIndex = 4 }) {
+    if (!fxLayerEl || !at) return null;
+    const el = document.createElement('div');
+    el.className = 'fx-card';
+    el.style.width = `${cardW}px`;
+    el.style.height = `${cardH}px`;
+    el.style.left = `${at.cx - cardW / 2}px`;
+    el.style.top = `${at.cy - cardH / 2}px`;
+    el.style.zIndex = String(zIndex);
+
+    const inner = document.createElement('div');
+    inner.className = 'fx-card-inner';
+    inner.innerHTML = svgHtml;
+    el.appendChild(inner);
+    fxLayerEl.appendChild(el);
+
+    return { el, innerEl: inner };
+  }
+
+  function spawnFlipCard({
+    cardId,
+    from,
+    to,
+    durationMs,
+    cardW = 40,
+    cardH = 62,
+    stay = false,
+    matched = false,
+    slap = true,
+    zIndex = 3,
+  }) {
     if (!fxLayerEl || !from || !to) return null;
-    const cardW = 44;
-    const cardH = 68;
 
     const wrap = document.createElement('div');
     wrap.className = 'fx-flip-wrap';
@@ -693,6 +1359,10 @@ export function createAnimator({ appEl, fxLayerEl, calloutLayerEl, sound }) {
     wrap.style.height = `${cardH}px`;
     wrap.style.left = `${from.cx - cardW / 2}px`;
     wrap.style.top = `${from.cy - cardH / 2}px`;
+    wrap.style.zIndex = String(zIndex);
+
+    const motion = document.createElement('div');
+    motion.className = 'fx-flip-motion';
 
     const inner = document.createElement('div');
     inner.className = 'fx-flip-inner';
@@ -700,25 +1370,65 @@ export function createAnimator({ appEl, fxLayerEl, calloutLayerEl, sound }) {
       `<div class="fx-flip-face fx-flip-face--back">${cardBackSvg()}</div>` +
       `<div class="fx-flip-face fx-flip-face--front">${cardSvg(cardId)}</div>`;
 
-    wrap.appendChild(inner);
+    motion.appendChild(inner);
+    wrap.appendChild(motion);
     fxLayerEl.appendChild(wrap);
 
     const dx = to.cx - from.cx;
     const dy = to.cy - from.cy;
+    const arcLift = matched ? 26 : 18;
+    const peakScale = matched ? 1.24 : 1.16;
 
     safeAnimate(
       wrap,
-      [
-        { transform: 'translate3d(0px, 0px, 0) scale(1)' },
-        { transform: `translate3d(${dx * 0.45}px, ${dy * 0.45 - 14}px, 0) scale(1.16)`, offset: 0.5 },
-        { transform: `translate3d(${dx}px, ${dy}px, 0) scale(1)` },
-      ],
+      slap
+        ? [
+            { transform: 'translate3d(0px, 0px, 0) scale(1)' },
+            {
+              transform: `translate3d(${dx * 0.45}px, ${dy * 0.45 - arcLift}px, 0) scale(${peakScale})`,
+              offset: 0.46,
+            },
+            { transform: `translate3d(${dx}px, ${dy}px, 0) scale(1.02)`, offset: 0.74 },
+            { transform: `translate3d(${dx}px, ${dy}px, 0) scale(1)` },
+          ]
+        : [
+            { transform: 'translate3d(0px, 0px, 0) scale(1)' },
+            {
+              transform: `translate3d(${dx * 0.48}px, ${dy * 0.48 - 16}px, 0) scale(1.14)`,
+              offset: 0.5,
+            },
+            { transform: `translate3d(${dx}px, ${dy}px, 0) scale(0.8)` },
+          ],
       {
-        duration: Math.max(50, durationMs),
-        easing: 'cubic-bezier(0.22, 0.8, 0.32, 1)',
+        duration: Math.max(55, durationMs),
+        easing: 'cubic-bezier(0.24, 0.78, 0.3, 1)',
         fill: 'forwards',
       },
     );
+
+    if (slap) {
+      const slapKeyframes = matched
+        ? [
+            { transform: 'scale(1, 1) translateY(0px)' },
+            { transform: 'scale(1, 1) translateY(0px)', offset: 0.71 },
+            { transform: 'scale(1.15, 0.85) translateY(1px)', offset: 0.75 },
+            { transform: 'scale(0.95, 1.07) translateY(-4px)', offset: 0.86 },
+            { transform: 'scale(1.02, 0.98) translateY(0px)', offset: 0.94 },
+            { transform: 'scale(1, 1) translateY(0px)' },
+          ]
+        : [
+            { transform: 'scale(1, 1) translateY(0px)' },
+            { transform: 'scale(1, 1) translateY(0px)', offset: 0.72 },
+            { transform: 'scale(1.08, 0.91) translateY(1px)', offset: 0.76 },
+            { transform: 'scale(0.98, 1.03) translateY(-3px)', offset: 0.87 },
+            { transform: 'scale(1, 1) translateY(0px)' },
+          ];
+      safeAnimate(motion, slapKeyframes, {
+        duration: Math.max(55, durationMs),
+        easing: 'ease-out',
+        fill: 'forwards',
+      });
+    }
 
     safeAnimate(
       inner,
@@ -727,7 +1437,7 @@ export function createAnimator({ appEl, fxLayerEl, calloutLayerEl, sound }) {
         { transform: 'rotateY(180deg)' },
       ],
       {
-        duration: Math.max(50, Math.floor(durationMs * 0.82)),
+        duration: Math.max(50, Math.floor(durationMs * 0.68)),
         easing: 'ease-in-out',
         fill: 'forwards',
       },
@@ -738,7 +1448,8 @@ export function createAnimator({ appEl, fxLayerEl, calloutLayerEl, sound }) {
         if (wrap.parentNode) wrap.parentNode.removeChild(wrap);
       }, durationMs + 45);
     }
-    return wrap;
+
+    return { el: wrap, innerEl: motion };
   }
 
   function showCallout(kind, text, durationMs) {
@@ -750,21 +1461,20 @@ export function createAnimator({ appEl, fxLayerEl, calloutLayerEl, sound }) {
     calloutLayerEl.innerHTML = '';
     calloutLayerEl.appendChild(banner);
 
-    const visibleMs = Math.max(durationMs, 360);
+    const visibleMs = Math.max(durationMs, 340);
     addTimer(() => {
       if (banner.parentNode) banner.parentNode.removeChild(banner);
-    }, visibleMs + 120);
+    }, visibleMs + 100);
   }
 
   function triggerScreenShake(durationMs) {
     if (!appEl) return;
     appEl.classList.remove('is-shaking');
-    // Force reflow safely so repeated shakes re-trigger
     void appEl.offsetWidth;
     appEl.classList.add('is-shaking');
     addTimer(() => {
       appEl.classList.remove('is-shaking');
-    }, Math.min(340, Math.max(180, durationMs)));
+    }, Math.min(360, Math.max(180, durationMs)));
   }
 
   function hideHandCardInDom(cardId) {
@@ -773,50 +1483,210 @@ export function createAnimator({ appEl, fxLayerEl, calloutLayerEl, sound }) {
     if (el) el.classList.add('is-anim-hidden');
   }
 
-  function hideTablePileInDom(month) {
-    if (!appEl || month === null || month === undefined) return;
-    const el = appEl.querySelector(`#table-zone [data-pile-month="${month}"]`);
+  function showHandCardInDom(cardId) {
+    if (!appEl || !cardId) return;
+    const el = appEl.querySelector(`#my-hand [data-card-id="${cardId}"]`);
+    if (el) el.classList.remove('is-anim-hidden');
+  }
+
+  function findTableCardEl(cardId) {
+    if (!appEl || !cardId) return null;
+    return appEl.querySelector(`#table-zone .table-pile-card[data-card-id="${cardId}"]`);
+  }
+
+  function hideTableCardInDom(cardId) {
+    const cardEl = findTableCardEl(cardId);
+    if (!cardEl) return;
+    cardEl.classList.remove('is-match-glow');
+    cardEl.classList.add('is-anim-hidden');
+
+    const pileEl = cardEl.closest('.table-pile');
+    if (pileEl) {
+      const remainingVisible = pileEl.querySelector('.table-pile-card:not(.is-anim-hidden)');
+      if (!remainingVisible) {
+        const badge = pileEl.querySelector('.table-pile-badge');
+        if (badge) badge.classList.add('is-anim-hidden');
+      }
+    }
+  }
+
+  function hideCapturedCardInDom(playerIdx, cardId) {
+    if (!appEl || !cardId) return;
+    const rootSel = playerIdx === 0 ? '#my-captured' : '#opp-captured';
+    const el = appEl.querySelector(`${rootSel} .cap-card[data-card-id="${cardId}"]`);
     if (el) el.classList.add('is-anim-hidden');
   }
 
-  function executeStepVisual(step, positions, landedByMonth) {
-    if (step.sound && sound) {
-      sound.play(step.sound);
+  function registerLandedCard(runtimeState, cardId, month, handle, rect) {
+    if (!handle) return;
+    const record = { cardId, month, el: handle.el, innerEl: handle.innerEl, rect };
+    if (cardId) {
+      runtimeState.landedElByCardId.set(cardId, record);
     }
+    if (month !== null && month !== undefined) {
+      const list = runtimeState.landedByMonth.get(month) || [];
+      list.push(record);
+      runtimeState.landedByMonth.set(month, list);
+    }
+  }
 
-    if (isTabHidden()) {
+  function playSoundNow(name) {
+    if (name && sound) {
+      sound.play(name);
+    }
+  }
+
+  function executeStepVisual(step, positions, runtimeState, { prevState = null, speed = 'normal' } = {}) {
+    const hidden = isTabHidden();
+
+    if (hidden) {
+      playSoundNow(step.sound);
       return;
     }
 
     const fallback = getFallbackRect(positions);
+    const cardW = positions?.tableCardSize?.w || 40;
+    const cardH = positions?.tableCardSize?.h || 62;
 
     switch (step.type) {
-      case 'callout':
-        showCallout(step.kind, step.text, step.durationMs);
-        if (step.screenShake) {
-          triggerScreenShake(step.durationMs);
+      case 'shake': {
+        playSoundNow(step.sound);
+        showCallout('shake', step.text, step.durationMs);
+
+        let cards = Array.isArray(step.cards) && step.cards.length > 0 ? step.cards : [];
+        if (cards.length === 0 && prevState?.players?.[step.player]?.hand) {
+          cards = prevState.players[step.player].hand.filter(
+            (id) => getCardMonthSafe(id) === step.month,
+          );
+        }
+
+        if (cards.length > 0 && fxLayerEl) {
+          const rootW = positions?.root?.w || 360;
+          const baseOrigin =
+            step.player === 0
+              ? positions?.myHandCenter || fallback
+              : positions?.oppHand || fallback;
+          const targetY =
+            step.player === 0
+              ? Math.max(90, baseOrigin.y - 74)
+              : Math.min((positions?.root?.h || 640) - 120, baseOrigin.cy + 78);
+          const showW = Math.min(54, Math.max(44, cardW + 8));
+          const showH = Math.round(showW * 1.55);
+          const spacing = showW + 8;
+
+          cards.forEach((cardId, idx) => {
+            const from =
+              step.player === 0
+                ? positions?.myHandCards?.get(cardId) || baseOrigin
+                : baseOrigin;
+            if (step.player === 0) hideHandCardInDom(cardId);
+
+            const targetCx = rootW / 2 + (idx - (cards.length - 1) / 2) * spacing;
+            const dx = targetCx - from.cx;
+            const dy = targetY - from.cy;
+            const fanDeg = (idx - (cards.length - 1) / 2) * 6;
+
+            const wrap = document.createElement('div');
+            wrap.className = 'fx-card';
+            wrap.style.width = `${showW}px`;
+            wrap.style.height = `${showH}px`;
+            wrap.style.left = `${from.cx - showW / 2}px`;
+            wrap.style.top = `${from.cy - showH / 2}px`;
+            wrap.style.zIndex = String(10 + idx);
+
+            const inner = document.createElement('div');
+            inner.className = 'fx-card-inner fx-card--shake-glow';
+            inner.innerHTML = cardSvg(cardId);
+            wrap.appendChild(inner);
+            fxLayerEl.appendChild(wrap);
+
+            safeAnimate(
+              wrap,
+              [
+                { transform: 'translate3d(0px, 0px, 0) scale(0.85)', opacity: 0.7 },
+                {
+                  transform: `translate3d(${dx}px, ${dy}px, 0) scale(1.06) rotate(${fanDeg}deg)`,
+                  opacity: 1,
+                  offset: 0.24,
+                },
+                {
+                  transform: `translate3d(${dx}px, ${dy}px, 0) scale(1.06) rotate(${fanDeg}deg)`,
+                  opacity: 1,
+                  offset: 0.80,
+                },
+                { transform: 'translate3d(0px, 0px, 0) scale(0.9)', opacity: 0 },
+              ],
+              {
+                duration: Math.max(120, step.durationMs),
+                easing: 'cubic-bezier(0.22, 0.8, 0.3, 1)',
+                fill: 'forwards',
+              },
+            );
+
+            safeAnimate(
+              inner,
+              [
+                { transform: 'rotate(0deg)' },
+                { transform: 'rotate(-12deg)', offset: 0.26 },
+                { transform: 'rotate(12deg)', offset: 0.40 },
+                { transform: 'rotate(-11deg)', offset: 0.54 },
+                { transform: 'rotate(10deg)', offset: 0.68 },
+                { transform: 'rotate(-5deg)', offset: 0.80 },
+                { transform: 'rotate(0deg)' },
+              ],
+              {
+                duration: Math.max(120, step.durationMs),
+                easing: 'ease-in-out',
+                fill: 'forwards',
+              },
+            );
+
+            addTimer(() => {
+              if (wrap.parentNode) wrap.parentNode.removeChild(wrap);
+            }, step.durationMs + 25);
+          });
+
+          if (step.player === 0) {
+            addTimer(() => {
+              for (const cardId of cards) {
+                showHandCardInDom(cardId);
+              }
+            }, Math.max(40, step.durationMs - 20));
+          }
         }
         break;
+      }
 
       case 'playCard': {
         const from =
           step.player === 0
             ? positions?.myHandCards?.get(step.cardId) || positions?.myHandCenter || fallback
             : positions?.oppHand || fallback;
-        const to = getTableTargetRect(positions, step.month, 0);
+        const to = getTableLandingRect(positions, step.month, runtimeState);
         if (step.player === 0) hideHandCardInDom(step.cardId);
-        const el = spawnFlyingCard({
+
+        const handle = spawnArcCard({
           svgHtml: cardSvg(step.cardId),
           from,
           to,
           durationMs: step.durationMs,
+          cardW: to.w || cardW,
+          cardH: to.h || cardH,
           stay: true,
+          slap: true,
+          matched: Boolean(step.matched),
+          zIndex: 4,
         });
-        if (el && step.month !== null) {
-          const list = landedByMonth.get(step.month) || [];
-          list.push(el);
-          landedByMonth.set(step.month, list);
-        }
+        registerLandedCard(runtimeState, step.cardId, step.month, handle, to);
+
+        const impactMs = Math.round(step.durationMs * 0.72);
+        addTimer(() => {
+          playSoundNow(step.sound);
+          spawnImpactRing(to, { strong: Boolean(step.matched), speed });
+          if (step.matched) {
+            spawnMatchFlash(to, { speed });
+          }
+        }, impactMs);
         break;
       }
 
@@ -827,60 +1697,98 @@ export function createAnimator({ appEl, fxLayerEl, calloutLayerEl, sound }) {
             : positions?.oppHand || fallback;
         const capTo = positions?.captured?.[step.player]?.pi || fallback;
         if (step.player === 0) hideHandCardInDom(step.cardId);
-        spawnFlyingCard({
+
+        playSoundNow(step.sound);
+        spawnArcCard({
           svgHtml: cardSvg(step.cardId),
           from,
           to: capTo,
           durationMs: step.durationMs,
-          cardW: 38,
-          cardH: 58,
+          cardW: Math.max(34, cardW - 4),
+          cardH: Math.max(52, cardH - 6),
+          shrinkEnd: true,
+          zIndex: 5,
         });
+
         if (step.drawnCard) {
           const deckFrom = positions?.deck || fallback;
-          const handTo = step.player === 0 ? positions?.myHandCenter || fallback : positions?.oppHand || fallback;
-          spawnFlyingCard({
+          const handTo =
+            step.player === 0 ? positions?.myHandCenter || fallback : positions?.oppHand || fallback;
+          spawnArcCard({
             svgHtml: step.player === 0 ? cardSvg(step.drawnCard) : cardBackSvg(),
             from: deckFrom,
             to: handTo,
-            durationMs: Math.max(80, step.durationMs - 30),
-            delayMs: 30,
-            cardW: 38,
-            cardH: 58,
+            durationMs: Math.max(90, step.durationMs - 40),
+            delayMs: 40,
+            cardW: Math.max(34, cardW - 4),
+            cardH: Math.max(52, cardH - 6),
+            zIndex: 5,
           });
         }
         break;
       }
 
       case 'bomb': {
-        showCallout('bomb', step.text, step.durationMs);
-        if (step.screenShake) {
-          triggerScreenShake(step.durationMs);
-        }
-        const to = getTableTargetRect(positions, step.month, 0);
-        step.cards.forEach((cardId, idx) => {
+        const cards = Array.isArray(step.cards) ? step.cards : [];
+        const stagger = Math.round(step.durationMs * 0.14);
+        const flightMs = Math.max(120, step.durationMs - stagger * Math.max(0, cards.length - 1));
+        let lastTarget = null;
+
+        cards.forEach((cardId, idx) => {
           const from =
             step.player === 0
               ? positions?.myHandCards?.get(cardId) || positions?.myHandCenter || fallback
               : positions?.oppHand || fallback;
           if (step.player === 0) hideHandCardInDom(cardId);
-          const el = spawnFlyingCard({
+
+          const to = getTableLandingRect(positions, step.month, runtimeState);
+          lastTarget = to;
+          const delayMs = idx * stagger;
+
+          const handle = spawnArcCard({
             svgHtml: cardSvg(cardId),
             from,
-            to: { ...to, cx: to.cx + (idx - 1) * 10 },
-            durationMs: Math.max(80, step.durationMs - idx * 25),
-            delayMs: idx * 25,
+            to,
+            durationMs: flightMs,
+            delayMs,
+            cardW: to.w || cardW,
+            cardH: to.h || cardH,
             stay: true,
+            slap: true,
+            matched: true,
+            highArc: true,
+            zIndex: 5 + idx,
           });
-          if (el && step.month !== null) {
-            const list = landedByMonth.get(step.month) || [];
-            list.push(el);
-            landedByMonth.set(step.month, list);
-          }
+          registerLandedCard(runtimeState, cardId, step.month, handle, to);
+
+          const slamMs = delayMs + Math.round(flightMs * 0.74);
+          const isFinal = idx === cards.length - 1;
+          addTimer(() => {
+            if (isFinal) {
+              playSoundNow(step.sound);
+              showCallout('bomb', step.text, step.durationMs);
+              if (step.screenShake) {
+                triggerScreenShake(step.durationMs);
+              }
+              spawnBombBurst(to, { speed });
+            } else {
+              playSoundNow('playCard');
+              spawnImpactRing(to, { strong: true, speed });
+            }
+          }, slamMs);
         });
+
+        if (cards.length === 0) {
+          playSoundNow(step.sound);
+          showCallout('bomb', step.text, step.durationMs);
+          if (step.screenShake) triggerScreenShake(step.durationMs);
+          if (lastTarget) spawnBombBurst(lastTarget, { speed });
+        }
         break;
       }
 
       case 'flipBonus': {
+        playSoundNow(step.sound);
         const from = positions?.deck || fallback;
         const to = positions?.captured?.[step.player]?.pi || fallback;
         spawnFlipCard({
@@ -888,77 +1796,244 @@ export function createAnimator({ appEl, fxLayerEl, calloutLayerEl, sound }) {
           from,
           to,
           durationMs: step.durationMs,
+          cardW: Math.max(34, cardW - 2),
+          cardH: Math.max(52, cardH - 4),
           stay: false,
+          slap: false,
+          zIndex: 6,
         });
         break;
       }
 
       case 'flipCard': {
         const from = positions?.deck || fallback;
-        const to = getTableTargetRect(positions, step.month, 1);
-        const el = spawnFlipCard({
+        const to = getTableLandingRect(positions, step.month, runtimeState);
+
+        addTimer(() => {
+          playSoundNow(step.sound);
+        }, Math.round(step.durationMs * 0.08));
+
+        const handle = spawnFlipCard({
           cardId: step.cardId,
           from,
           to,
           durationMs: step.durationMs,
+          cardW: to.w || cardW,
+          cardH: to.h || cardH,
           stay: true,
+          matched: Boolean(step.matched),
+          slap: true,
+          zIndex: 6,
         });
-        if (el && step.month !== null) {
-          const list = landedByMonth.get(step.month) || [];
-          list.push(el);
-          landedByMonth.set(step.month, list);
+        registerLandedCard(runtimeState, step.cardId, step.month, handle, to);
+
+        const impactMs = Math.round(step.durationMs * 0.74);
+        addTimer(() => {
+          if (step.landSound) playSoundNow(step.landSound);
+          spawnImpactRing(to, { strong: Boolean(step.matched), speed });
+          if (step.matched) {
+            spawnMatchFlash(to, { speed });
+          }
+        }, impactMs);
+        break;
+      }
+
+      case 'matchHold': {
+        const entries =
+          Array.isArray(step.entries) && step.entries.length > 0
+            ? step.entries
+            : [{ month: step.month, cards: Array.isArray(step.cards) ? step.cards : [] }];
+
+        for (const entry of entries) {
+          let sumX = 0;
+          let sumY = 0;
+          let count = 0;
+
+          for (const cardId of entry.cards) {
+            const landed = runtimeState.landedElByCardId.get(cardId);
+            if (landed) {
+              if (landed.innerEl) landed.innerEl.classList.add('fx-card--match-glow');
+              if (landed.rect) {
+                sumX += landed.rect.cx;
+                sumY += landed.rect.cy;
+                count += 1;
+              }
+              continue;
+            }
+
+            const domCard = findTableCardEl(cardId);
+            if (domCard) {
+              domCard.classList.add('is-match-glow');
+              const r = positions?.tablePileCards?.get(cardId);
+              if (r) {
+                sumX += r.cx;
+                sumY += r.cy;
+                count += 1;
+              }
+              continue;
+            }
+
+            // Card came from pendingTurn (e.g. chooseMatch resolution): spawn landed card overlapping matched floor pile
+            const to = getTableLandingRect(positions, entry.month, runtimeState);
+            const handle = spawnStaticLandedCard({
+              svgHtml: cardSvg(cardId),
+              at: to,
+              cardW: to.w || cardW,
+              cardH: to.h || cardH,
+              zIndex: 7,
+            });
+            if (handle) {
+              handle.innerEl.classList.add('fx-card--match-glow');
+              registerLandedCard(runtimeState, cardId, entry.month, handle, to);
+              sumX += to.cx;
+              sumY += to.cy;
+              count += 1;
+            }
+          }
+
+          if ((step.specialFx === 'jjok' || step.specialFx === 'tdadak') && count > 0) {
+            spawnSparkles(
+              { cx: sumX / count, cy: sumY / count },
+              { kind: step.specialFx, durationMs: step.durationMs },
+            );
+          }
         }
         break;
       }
 
       case 'capture': {
-        // Remove landed preview cards for this month and hide original table pile
-        const landed = landedByMonth.get(step.month);
-        if (landed) {
-          for (const el of landed) {
-            if (el.parentNode) el.parentNode.removeChild(el);
-          }
-          landedByMonth.delete(step.month);
-        }
-        hideTablePileInDom(step.month);
+        playSoundNow(step.sound);
+        const cards = Array.isArray(step.cards) ? step.cards : [];
+        const stagger = Math.min(34, Math.floor((step.durationMs * 0.24) / Math.max(1, cards.length)));
+        const fallbackFrom =
+          (step.month !== null ? positions?.tablePiles?.get(step.month) : null) ||
+          positions?.tableCenter ||
+          fallback;
 
-        const from = getTableTargetRect(positions, step.month, 0);
-        const cards = step.cards || [];
         cards.forEach((cardId, idx) => {
+          let from = null;
+          const landed = runtimeState.landedElByCardId.get(cardId);
+          if (landed) {
+            from = landed.rect;
+            if (landed.el && landed.el.parentNode) {
+              landed.el.parentNode.removeChild(landed.el);
+            }
+            runtimeState.landedElByCardId.delete(cardId);
+          } else {
+            from = positions?.tablePileCards?.get(cardId) || null;
+            hideTableCardInDom(cardId);
+          }
+
+          if (!from) {
+            const m = getCardMonthSafe(cardId);
+            from = (m !== null ? positions?.tablePiles?.get(m) : null) || fallbackFrom;
+          }
+
           const group = getCardCaptureGroup(cardId);
           const to = positions?.captured?.[step.player]?.[group] || fallback;
-          spawnFlyingCard({
+          const delayMs = idx * stagger;
+
+          spawnArcCard({
             svgHtml: cardSvg(cardId),
-            from: { ...from, cx: from.cx + (idx - (cards.length - 1) / 2) * 8 },
+            from,
             to,
-            durationMs: Math.max(80, step.durationMs - idx * 15),
-            delayMs: idx * 15,
-            cardW: 34,
-            cardH: 52,
+            durationMs: Math.max(110, step.durationMs - delayMs),
+            delayMs,
+            cardW: from.w || cardW,
+            cardH: from.h || cardH,
+            stay: false,
+            slap: false,
+            shrinkEnd: true,
+            zIndex: 8 + idx,
           });
         });
+
+        if (Array.isArray(step.months)) {
+          for (const m of step.months) {
+            const remaining = (runtimeState.landedByMonth.get(m) || []).filter((rec) =>
+              runtimeState.landedElByCardId.has(rec.cardId),
+            );
+            if (remaining.length === 0) runtimeState.landedByMonth.delete(m);
+            else runtimeState.landedByMonth.set(m, remaining);
+          }
+        }
         break;
       }
 
       case 'stealPi': {
-        const from = positions?.captured?.[step.from]?.pi || fallback;
+        playSoundNow(step.sound);
+        const fallbackFrom = positions?.captured?.[step.from]?.pi || fallback;
         const to = positions?.captured?.[step.to]?.pi || fallback;
-        const cards = step.cards || [];
+        const cards = Array.isArray(step.cards) ? step.cards : [];
+        const stagger = Math.min(35, Math.floor((step.durationMs * 0.2) / Math.max(1, cards.length)));
+
         cards.forEach((cardId, idx) => {
-          spawnFlyingCard({
+          const from = positions?.capturedCards?.get(cardId) || {
+            ...fallbackFrom,
+            cx: fallbackFrom.cx + idx * 8,
+          };
+          hideCapturedCardInDom(step.from, cardId);
+
+          spawnArcCard({
             svgHtml: cardSvg(cardId),
-            from: { ...from, cx: from.cx + idx * 8 },
+            from,
             to,
-            durationMs: Math.max(90, step.durationMs - idx * 25),
-            delayMs: idx * 25,
+            durationMs: Math.max(100, step.durationMs - idx * stagger),
+            delayMs: idx * stagger,
             cardW: 34,
             cardH: 52,
+            stay: false,
+            slap: false,
+            zIndex: 12 + idx,
           });
         });
         break;
       }
 
+      case 'callout': {
+        playSoundNow(step.sound);
+        showCallout(step.kind, step.text, step.durationMs);
+        if (step.screenShake) {
+          triggerScreenShake(step.durationMs);
+        }
+
+        if (step.kind === 'ppuk' && step.wobble && step.month !== null && step.month !== undefined) {
+          const wobbleKeyframes = [
+            { transform: 'translate3d(0px, 0px, 0) rotate(0deg)' },
+            { transform: 'translate3d(-7px, 0px, 0) rotate(-6deg)', offset: 0.16 },
+            { transform: 'translate3d(7px, 0px, 0) rotate(6deg)', offset: 0.34 },
+            { transform: 'translate3d(-5px, 0px, 0) rotate(-4.5deg)', offset: 0.52 },
+            { transform: 'translate3d(4px, 0px, 0) rotate(3.5deg)', offset: 0.70 },
+            { transform: 'translate3d(-2px, 0px, 0) rotate(-1.5deg)', offset: 0.86 },
+            { transform: 'translate3d(0px, 0px, 0) rotate(0deg)' },
+          ];
+          const wobbleOpts = {
+            duration: Math.max(180, Math.min(520, step.durationMs)),
+            easing: 'ease-in-out',
+          };
+
+          const pileEl = appEl?.querySelector(`#table-zone [data-pile-month="${step.month}"]`);
+          if (pileEl) {
+            for (const c of pileEl.querySelectorAll('.is-match-glow')) {
+              c.classList.remove('is-match-glow');
+            }
+            pileEl.classList.add('is-ppuk-wobble');
+            safeAnimate(pileEl, wobbleKeyframes, wobbleOpts);
+          }
+
+          const landedList = runtimeState.landedByMonth.get(step.month) || [];
+          for (const rec of landedList) {
+            if (rec.innerEl) {
+              rec.innerEl.classList.remove('fx-card--match-glow');
+              safeAnimate(rec.innerEl, wobbleKeyframes, wobbleOpts);
+            }
+          }
+        }
+        break;
+      }
+
       case 'dealBurst': {
+        playSoundNow(step.sound);
         const from = positions?.deck || positions?.tableCenter || fallback;
         let to = positions?.tableCenter || fallback;
         if (step.target === 'myHand') to = positions?.myHandCenter || fallback;
@@ -968,14 +2043,17 @@ export function createAnimator({ appEl, fxLayerEl, calloutLayerEl, sound }) {
         const count = Math.min(3, step.count || 2);
         for (let i = 0; i < count; i += 1) {
           const offset = (i - (count - 1) / 2) * spread;
-          spawnFlyingCard({
+          spawnArcCard({
             svgHtml: cardBackSvg(),
             from,
             to: { ...to, cx: to.cx + offset },
-            durationMs: Math.max(65, step.durationMs - i * 12),
-            delayMs: i * 12,
+            durationMs: Math.max(55, step.durationMs - i * 10),
+            delayMs: i * 10,
             cardW: 34,
             cardH: 52,
+            stay: false,
+            slap: false,
+            zIndex: 4,
           });
         }
         break;
@@ -986,7 +2064,7 @@ export function createAnimator({ appEl, fxLayerEl, calloutLayerEl, sound }) {
     }
   }
 
-  function runSteps(steps, totalDurationMs, positions, onScoreUpdate) {
+  function runSteps(steps, totalDurationMs, positions, onScoreUpdate, { prevState = null, speed = 'normal' } = {}) {
     cancel();
     const myRunId = runSeq;
 
@@ -998,7 +2076,11 @@ export function createAnimator({ appEl, fxLayerEl, calloutLayerEl, sound }) {
     return new Promise((resolve) => {
       activeResolve = resolve;
       let finished = false;
-      const landedByMonth = new Map();
+      const runtimeState = {
+        landedByMonth: new Map(),
+        landedElByCardId: new Map(),
+        virtualBaseByMonth: new Map(),
+      };
 
       const finish = (cancelled) => {
         if (finished) return;
@@ -1026,7 +2108,7 @@ export function createAnimator({ appEl, fxLayerEl, calloutLayerEl, sound }) {
           }
         }
         finish(false);
-      }, Math.max(200, totalDurationMs + 450));
+      }, Math.max(250, totalDurationMs + 600));
 
       let idx = 0;
       const next = () => {
@@ -1047,7 +2129,7 @@ export function createAnimator({ appEl, fxLayerEl, calloutLayerEl, sound }) {
               onScoreUpdate();
             }
           } else {
-            executeStepVisual(step, positions, landedByMonth);
+            executeStepVisual(step, positions, runtimeState, { prevState, speed });
           }
         } catch {
           // Never stall on visual error
@@ -1070,20 +2152,23 @@ export function createAnimator({ appEl, fxLayerEl, calloutLayerEl, sound }) {
     capturePositions,
     cancel,
 
-    runPlan(plan, { positions, onScoreUpdate } = {}) {
+    runPlan(plan, { positions, prevState = null, onScoreUpdate } = {}) {
       if (!plan || !Array.isArray(plan.steps)) {
         if (typeof onScoreUpdate === 'function') onScoreUpdate();
         return Promise.resolve({ cancelled: false });
       }
-      return runSteps(plan.steps, plan.totalDurationMs, positions, onScoreUpdate);
+      return runSteps(plan.steps, plan.totalDurationMs, positions, onScoreUpdate, {
+        prevState,
+        speed: plan.speed || 'normal',
+      });
     },
 
-    runDeal({ positions } = {}) {
-      const plan = buildDealPlan({ reducedMotion: isReducedMotion() });
+    runDeal({ positions, speed = 'normal' } = {}) {
+      const plan = buildDealPlan({ reducedMotion: isReducedMotion(), speed });
       if (plan.steps.length === 0) {
         return Promise.resolve({ cancelled: false });
       }
-      return runSteps(plan.steps, plan.totalDurationMs, positions, null);
+      return runSteps(plan.steps, plan.totalDurationMs, positions, null, { speed: plan.speed });
     },
   };
 }

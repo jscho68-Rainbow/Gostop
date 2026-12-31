@@ -3,7 +3,7 @@ import { chooseAction, makeView } from '../ai.js';
 import { createView } from './view.js';
 import { createStore } from './store.js';
 import { createSoundEngine } from './sound.js';
-import { buildAnimationPlan, createAnimator } from './anim.js';
+import { FAST_SPEED_SCALE, buildAnimationPlan, createAnimator } from './anim.js';
 
 const POINT_VALUE = 100;
 const OPPONENT_DELAY_MS = 450;
@@ -52,6 +52,7 @@ const model = {
   roundLevel: initialSaved.selectedLevel,
   autoPlay: false,
   soundEnabled: initialSaved.soundEnabled,
+  animSpeed: initialSaved.animSpeed,
   nyang: initialSaved.nyang,
   nextFirstPlayer: initialSaved.nextFirstPlayer,
   nextStakeMultiplier: initialSaved.nextStakeMultiplier,
@@ -82,6 +83,7 @@ function syncModelFromStore() {
   const saved = store.getData();
   model.selectedLevel = saved.selectedLevel;
   model.soundEnabled = saved.soundEnabled;
+  model.animSpeed = saved.animSpeed;
   model.nyang = saved.nyang;
   model.nextFirstPlayer = saved.nextFirstPlayer;
   model.nextStakeMultiplier = saved.nextStakeMultiplier;
@@ -132,7 +134,9 @@ function scheduleAutomatedTurnIfNeeded() {
     return;
   }
 
-  const delay = isOpponentTurn ? OPPONENT_DELAY_MS : AUTO_PLAYER_DELAY_MS;
+  const baseDelay = isOpponentTurn ? OPPONENT_DELAY_MS : AUTO_PLAYER_DELAY_MS;
+  const delay =
+    model.animSpeed === 'fast' ? Math.round(baseDelay * FAST_SPEED_SCALE) : baseDelay;
   aiTimerId = setTimeout(() => {
     aiTimerId = null;
     runAutomatedStep();
@@ -186,6 +190,7 @@ async function executeAction(action) {
 
   const plan = buildAnimationPlan(events, {
     reducedMotion: animator.isReducedMotion(),
+    speed: model.animSpeed,
   });
 
   model.isAnimating = true;
@@ -193,6 +198,7 @@ async function executeAction(action) {
 
   const animResult = await animator.runPlan(plan, {
     positions,
+    prevState,
     onScoreUpdate() {
       // Update board & scores at the scoreUpdate step while keeping modals suppressed
       view.render(model);
@@ -254,7 +260,7 @@ async function startNewRound() {
   view.render(model);
 
   const positions = animator.capturePositions();
-  const dealResult = await animator.runDeal({ positions });
+  const dealResult = await animator.runDeal({ positions, speed: model.animSpeed });
   if (dealResult.cancelled) {
     return;
   }
@@ -263,6 +269,7 @@ async function startNewRound() {
   if (gameState.phase === 'ended' && gameState.result?.reason === 'chongtong') {
     const ctPlan = buildAnimationPlan([{ type: 'gameEnded', result: gameState.result }], {
       reducedMotion: animator.isReducedMotion(),
+      speed: model.animSpeed,
     });
     const ctRes = await animator.runPlan(ctPlan, { positions });
     if (ctRes.cancelled) {
@@ -303,6 +310,17 @@ const view = createView({
     syncModelFromStore();
     if (model.isAnimating) {
       view.updateSoundButtons(next);
+    } else {
+      view.render(model);
+    }
+  },
+
+  onToggleSpeed() {
+    const next = model.animSpeed === 'fast' ? 'normal' : 'fast';
+    store.setAnimSpeed(next);
+    syncModelFromStore();
+    if (model.isAnimating) {
+      view.updateSpeedButtons(next);
     } else {
       view.render(model);
     }
