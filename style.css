@@ -1677,3 +1677,39 @@ body {
   #opp-info .info-right .ctrl-btn { padding-left: 5px; padding-right: 5px; }
   #opp-info .opp-hand-pill { padding-left: 5px; padding-right: 5px; }
 }
+
+/* 추천 */
+.ctrl-btn--hint { border-color: #8ef0a8; color: #c9ffd8; }
+.hand-card-btn.is-hint:not(:disabled) {
+  border-color: #5dff8f;
+  box-shadow: 0 0 14px 4px rgba(93, 255, 143, 0.85);
+  transform: translateY(-8px);
+  animation: none;
+  opacity: 1;
+  filter: none;
+}
+.hand-hint-tag {
+  position: absolute;
+  bottom: -4px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 3;
+  background: #1f8a45;
+  color: #fff;
+  font-size: 10px;
+  font-weight: 800;
+  padding: 0 6px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+.ctrl-btn.is-hint,
+.match-option-btn.is-hint,
+.modal-btn-row [data-gostop].is-hint {
+  outline: 3px solid #5dff8f;
+  outline-offset: 1px;
+}
+@media (max-width: 400px) {
+  #my-info { padding-left: 6px; padding-right: 6px; gap: 4px; }
+  #my-info .info-right { gap: 3px; }
+  #my-info .info-right .ctrl-btn { padding-left: 6px; padding-right: 6px; }
+}

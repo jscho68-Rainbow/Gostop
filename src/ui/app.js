@@ -1,5 +1,6 @@
 import { createGame, applyAction, getLegalActions } from '../engine.js';
 import { chooseAction, makeView } from '../ai.js';
+import { getCard } from '../cards.js';
 import { createView } from './view.js';
 import { createStore } from './store.js';
 import { createSoundEngine } from './sound.js';
@@ -141,6 +142,21 @@ function scheduleAutomatedTurnIfNeeded() {
     aiTimerId = null;
     runAutomatedStep();
   }, delay);
+}
+
+function describeHint(safeView, action) {
+  if (action.type === 'go') return '추천: 고 — 점수를 더 노려 볼 만합니다.';
+  if (action.type === 'stop') return '추천: 스톱 — 지금 끝내는 편이 안전합니다.';
+  if (action.type === 'chooseMatch') return '추천 표시한 패를 먹는 것이 좋습니다.';
+  if (action.type === 'bomb') return `추천: ${action.month}월 폭탄`;
+  if (action.type === 'flip') return '추천: 손패를 아끼고 뒤집기만';
+  const card = getCard(action.cardId);
+  if (card.isBonus) return '추천: 보너스패 — 먼저 챙기고 한 장을 더 받습니다.';
+  if (action.shake) return `추천: ${card.month}월 패를 흔들고 내기`;
+  const matches = safeView.table.some((pile) => pile.month === card.month);
+  return matches
+    ? `추천: ${card.month}월 패 — 바닥의 짝을 먹습니다.`
+    : `추천: ${card.month}월 패 — 지금 내놓기에 손해가 적습니다.`;
 }
 
 function runAutomatedStep() {
@@ -440,6 +456,18 @@ const view = createView({
       view.render(model);
       scheduleAutomatedTurnIfNeeded();
     }
+  },
+
+  // 컴퓨터 고수(레벨 3)의 판단을 내 시점에 적용한다. 상대 손패와 더미는 보지 않는다.
+  onHint() {
+    const state = model.gameState;
+    if (!state || state.phase === 'ended' || state.currentPlayer !== 0) return;
+    if (model.isAnimating || model.autoPlay) return;
+    const safeView = makeView(state, 0);
+    const action = chooseAction(safeView, 3, Math.random);
+    model.hint = { state, action };
+    view.render(model);
+    view.showToast(describeHint(safeView, action));
   },
 
   onPlayCardClick(cardId) {

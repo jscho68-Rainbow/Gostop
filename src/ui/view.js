@@ -262,6 +262,15 @@ function speedButtonHtml(speed, verbose = false) {
   );
 }
 
+// 추천은 요청한 그 상태에서만 유효하다.
+function hintFor(appModel) {
+  return appModel.hint?.state === appModel.gameState ? appModel.hint.action : null;
+}
+
+function hintButtonHtml() {
+  return '<button type="button" class="ctrl-btn ctrl-btn--hint" data-hint="1">추천</button>';
+}
+
 function autoLabel(on) {
   return on ? '자동 ON' : '자동';
 }
@@ -333,6 +342,10 @@ export function createView(handlers) {
       handlers.onFlipClick();
       return;
     }
+    if (e.target.closest('[data-hint]')) {
+      handlers.onHint();
+      return;
+    }
     if (e.target.closest('[data-toggle-auto]')) {
       handlers.onToggleAuto();
     }
@@ -389,6 +402,11 @@ export function createView(handlers) {
       const choice = shakeBtn.dataset.shakeChoice;
       if (choice === 'cancel') handlers.onCancelShake();
       else handlers.onConfirmShake(choice === 'shake');
+      return;
+    }
+
+    if (e.target.closest('[data-hint]')) {
+      handlers.onHint();
       return;
     }
 
@@ -691,6 +709,9 @@ export function createView(handlers) {
       `${autoLabel(appModel.autoPlay)}` +
       `</button>`;
 
+    const hint = hintFor(appModel);
+    const hintBtnHtml = canHumanAct && !appModel.autoPlay ? hintButtonHtml() : '';
+
     el.myInfo.innerHTML =
       `<div class="info-primary">` +
       `<span class="player-name">나</span>` +
@@ -699,7 +720,7 @@ export function createView(handlers) {
       (me.goCount > 0 ? `<span class="badge badge--go">${me.goCount}고</span>` : '') +
       mySpecials.map((s) => `<span class="badge badge--special">${s}</span>`).join('') +
       `</div>` +
-      `<div class="info-right">${bombButtonsHtml}${flipBtnHtml}${autoBtnHtml}</div>`;
+      `<div class="info-right">${bombButtonsHtml}${flipBtnHtml}${hintBtnHtml}${autoBtnHtml}</div>`;
 
     // 6. My Hand (sorted by month for readability; never mutates state)
     const sortedHand = sortCardsByMonth(me.hand);
@@ -722,6 +743,8 @@ export function createView(handlers) {
           const classes = ['hand-card-btn'];
           if (isMatch) classes.push('is-match');
           if (isBonus) classes.push('is-bonus');
+          const isHint = hint?.type === 'play' && hint.cardId === id;
+          if (isHint) classes.push('is-hint');
 
           const markerHtml = isMatch
             ? `<span class="hand-match-marker" aria-hidden="true">★</span>`
@@ -735,6 +758,7 @@ export function createView(handlers) {
             cardSvg(id) +
             markerHtml +
             tagHtml +
+            (isHint ? `<span class="hand-hint-tag">추천</span>` : '') +
             `</button>`
           );
         })
@@ -743,8 +767,27 @@ export function createView(handlers) {
       el.myHand.innerHTML = cardsHtml;
     }
 
+    if (hint?.type === 'bomb') {
+      el.myInfo.querySelector(`[data-bomb-month="${hint.month}"]`)?.classList.add('is-hint');
+    } else if (hint?.type === 'flip') {
+      el.myInfo.querySelector('[data-flip-turn]')?.classList.add('is-hint');
+    }
+
     // 7. Modals
     renderModal(appModel);
+  }
+
+  // 선택창(먹을 패, 고/스톱)에 추천 버튼과 추천 표시를 붙인다.
+  function addModalHint(appModel) {
+    const card = el.modalLayer.querySelector('.modal-card');
+    if (!card || appModel.autoPlay) return;
+    card.insertAdjacentHTML('beforeend', `<div class="modal-btn-row">${hintButtonHtml()}</div>`);
+    const hint = hintFor(appModel);
+    if (hint?.type === 'chooseMatch') {
+      card.querySelector(`[data-match-card="${hint.cardId}"]`)?.classList.add('is-hint');
+    } else if (hint) {
+      card.querySelector(`[data-gostop="${hint.type}"]`)?.classList.add('is-hint');
+    }
   }
 
   function renderModal(appModel) {
@@ -785,10 +828,12 @@ export function createView(handlers) {
       }
       if (state.phase === 'chooseMatch') {
         renderChooseMatchModal(state);
+        addModalHint(appModel);
         return;
       }
       if (state.phase === 'goStop') {
         renderGoStopModal(state);
+        addModalHint(appModel);
         return;
       }
     }
