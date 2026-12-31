@@ -1,15 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { ALL_CARD_IDS, collectAllCardIdsInState, createRng } from '../src/cards.js';
+import { ALL_CARD_IDS, collectAllCardIdsInState, createRng, getDeckIds } from '../src/cards.js';
 import { applyAction, createGame, getLegalActions, createCustomState } from '../src/engine.js';
 import { chooseAction, makeView } from '../src/ai.js';
+import { getPresetRules } from '../src/rules.js';
 import {
+  MAX_CUSTOM_RULES,
   STARTING_NYANG,
   STORAGE_KEY,
   STORE_VERSION,
   createDefaultData,
   createStore,
+  validateGameState,
 } from '../src/ui/store.js';
 
 function createMemoryStorage(initial = {}) {
@@ -108,7 +111,7 @@ test('store saves under key dalbit-matgo and restores all fields accurately', ()
   const restored = store2.getData();
 
   assert.equal(restored.version, STORE_VERSION);
-  assert.deepEqual(restored.nyang, [STARTING_NYANG, STARTING_NYANG]);
+  assert.deepEqual(restored.nyang, [STARTING_NYANG, STARTING_NYANG, STARTING_NYANG]);
   assert.equal(restored.selectedLevel, 3);
   assert.equal(restored.soundEnabled, false);
   assert.equal(restored.animSpeed, 'fast');
@@ -283,7 +286,7 @@ test('store tracks per-level stats, streaks, maxWinNyang, nagari, and bankrupt n
   const storeBankrupt = createStore(storage);
   const wasResetBankrupt = storeBankrupt.prepareNewGameNyang();
   assert.equal(wasResetBankrupt, true);
-  assert.deepEqual(storeBankrupt.getData().nyang, [STARTING_NYANG, STARTING_NYANG]);
+  assert.deepEqual(storeBankrupt.getData().nyang, [STARTING_NYANG, STARTING_NYANG, STARTING_NYANG]);
   assert.equal(storeBankrupt.getData().nextFirstPlayer, 0);
   assert.equal(storeBankrupt.getData().nextStakeMultiplier, 1);
 });
@@ -408,7 +411,9 @@ test('old saved data without animSpeed loads unchanged and defaults animSpeed to
   const data = store.getData();
 
   assert.equal(data.animSpeed, 'normal');
-  assert.deepEqual(data.nyang, [134500, 65500]);
+  assert.deepEqual(data.nyang, [134500, 65500, STARTING_NYANG]);
+  assert.equal(data.playerCount, 2);
+  assert.equal(data.pointValue, 100);
   assert.equal(data.selectedLevel, 3);
   assert.equal(data.nextFirstPlayer, 1);
   assert.equal(data.nextStakeMultiplier, 2);
@@ -417,6 +422,7 @@ test('old saved data without animSpeed loads unchanged and defaults animSpeed to
   assert.equal(data.stats.bestStreak, 5);
   assert.equal(data.stats.maxWinNyang, 24000);
   assert.deepEqual(data.stats.byLevel[2], { wins: 4, losses: 2, draws: 1 });
+  assert.deepEqual(data.stats.byPlayerCount[2][2], { wins: 4, losses: 2, draws: 1 });
   assert.equal(store.hasInProgressGame(), true);
   assert.equal(data.activeGame.roundId, 'legacy-round-1');
   assert.deepEqual(data.activeGame.state, inProgress);
@@ -440,10 +446,320 @@ test('resetAllRecords preserves animSpeed alongside soundEnabled and selectedLev
   assert.equal(reloaded.animSpeed, 'fast');
   assert.equal(reloaded.soundEnabled, false);
   assert.equal(reloaded.selectedLevel, 3);
-  assert.deepEqual(reloaded.nyang, [STARTING_NYANG, STARTING_NYANG]);
+  assert.deepEqual(reloaded.nyang, [STARTING_NYANG, STARTING_NYANG, STARTING_NYANG]);
   assert.equal(reloaded.stats.currentStreak, 0);
   assert.equal(reloaded.stats.bestStreak, 0);
   assert.equal(reloaded.stats.maxWinNyang, 0);
   assert.deepEqual(reloaded.stats.byLevel[3], { wins: 0, losses: 0, draws: 0 });
   assert.equal(reloaded.activeGame, null);
+});
+
+test('legacy saved state without rules/sidePayments/openingEvents loads and continues cleanly', () => {
+  const fullState = findGameAtPhase('play');
+  const legacyState = JSON.parse(JSON.stringify(fullState));
+  delete legacyState.rules;
+  delete legacyState.sidePayments;
+  delete legacyState.openingEvents;
+  delete legacyState.turnCaptured;
+  for (const p of legacyState.players) {
+    delete p.turnsTaken;
+    delete p.firstPpukStreak;
+    delete p.hasThreePairs;
+    delete p.teukpiClaimed;
+  }
+
+  const legacyPayload = {
+    version: STORE_VERSION,
+    nyang: [120000, 80000],
+    selectedLevel: 2,
+    nextFirstPlayer: 0,
+    nextStakeMultiplier: 1,
+    soundEnabled: true,
+    stats: {
+      byLevel: {
+        1: { wins: 1, losses: 0, draws: 0 },
+        2: { wins: 3, losses: 2, draws: 1 },
+        3: { wins: 0, losses: 1, draws: 0 },
+      },
+      currentStreak: 1,
+      bestStreak: 2,
+      maxWinNyang: 9000,
+    },
+    activeGame: {
+      roundId: 'very-old-round',
+      aiLevel: 2,
+      state: legacyState,
+      settled: false,
+      lastTransfer: 0,
+    },
+    settledRoundIds: [],
+  };
+
+  const storage = createMemoryStorage({ [STORAGE_KEY]: JSON.stringify(legacyPayload) });
+  const store = createStore(storage);
+  const data = store.getData();
+
+  assert.equal(store.hasInProgressGame(), true);
+  assert.deepEqual(data.nyang, [120000, 80000, STARTING_NYANG]);
+  assert.equal(data.playerCount, 2);
+  assert.deepEqual(data.stats.byPlayerCount[2][2], { wins: 3, losses: 2, draws: 1 });
+  assert.deepEqual(data.stats.byPlayerCount[3][2], { wins: 0, losses: 0, draws: 0 });
+
+  // Resumed legacy state plays cleanly to completion
+  let state = store.getActiveGame().state;
+  const rng = createRng(404);
+  let steps = 0;
+  while (state.phase !== 'ended') {
+    steps += 1;
+    assert.ok(steps < 250);
+    const action = chooseAction(makeView(state, state.currentPlayer), 2, rng);
+    ({ state } = applyAction(state, action));
+  }
+  store.updateActiveGameState(state);
+  const settled = store.settleActiveGame();
+  assert.equal(settled.settled, true);
+  // 2-player round must not touch 3rd player's nyang
+  assert.equal(settled.data.nyang[2], STARTING_NYANG);
+});
+
+test('3-player game with 5 bonus cards saves, validates, reloads, and resumes to completion', () => {
+  const storage = createMemoryStorage();
+  const store1 = createStore(storage);
+  const gangwonRules = getPresetRules('gangwon', 3);
+  assert.equal(gangwonRules.bonusCards, 5);
+
+  let state = createGame({
+    seed: 55,
+    players: 3,
+    firstPlayer: 0,
+    stakeMultiplier: 1,
+    pointValue: 500,
+    rules: gangwonRules,
+  });
+  const rng = createRng(55);
+  for (let i = 0; i < 6 && state.phase !== 'ended'; i += 1) {
+    const action = chooseAction(makeView(state, state.currentPlayer), 2, rng);
+    ({ state } = applyAction(state, action));
+  }
+
+  assert.equal(validateGameState(state), true);
+
+  // Missing a card must fail validation
+  const broken = JSON.parse(JSON.stringify(state));
+  broken.deck.pop();
+  assert.equal(validateGameState(broken), false);
+
+  store1.setPlayerCount(3);
+  store1.startRound({ state, aiLevel: 2, ruleName: '강원식', roundId: 'round-3p-gangwon' });
+
+  const store2 = createStore(storage);
+  assert.equal(store2.getData().playerCount, 3);
+  assert.equal(store2.hasInProgressGame(), state.phase !== 'ended');
+
+  let resumed = store2.getActiveGame().state;
+  assert.equal(resumed.players.length, 3);
+  assert.equal(resumed.rules.bonusCards, 5);
+  assert.equal(store2.getActiveGame().ruleName, '강원식');
+
+  let steps = 0;
+  const expectedIds = getDeckIds(5);
+  while (resumed.phase !== 'ended') {
+    steps += 1;
+    assert.ok(steps < 300);
+    const action = chooseAction(makeView(resumed, resumed.currentPlayer), 2, rng);
+    ({ state: resumed } = applyAction(resumed, action));
+    store2.updateActiveGameState(resumed);
+
+    const allIds = collectAllCardIdsInState(resumed);
+    assert.equal(allIds.length, expectedIds.length);
+    assert.equal(new Set(allIds).size, expectedIds.length);
+  }
+
+  const settled = store2.settleActiveGame();
+  assert.equal(settled.settled, true);
+  assert.equal(
+    settled.data.nyang[0] + settled.data.nyang[1] + settled.data.nyang[2],
+    STARTING_NYANG * 3,
+  );
+  // 3p settlement updates 3p stats only (2p byLevel stays untouched)
+  assert.deepEqual(settled.data.stats.byLevel[2], { wins: 0, losses: 0, draws: 0 });
+  const rec3 = settled.data.stats.byPlayerCount[3][2];
+  assert.equal(rec3.wins + rec3.losses + rec3.draws, 1);
+});
+
+test('3-player settlement applies result.payments, nagari sidePayments, bankruptcy cap, and prevents double settle', () => {
+  // 1. 3p win with payments (including gobak payer paying both shares)
+  const storage = createMemoryStorage();
+  const store = createStore(storage);
+
+  let state3p = null;
+  for (let seed = 1; seed <= 200; seed += 1) {
+    let s = createGame({ seed, players: 3, firstPlayer: 0, pointValue: 100 });
+    const rng = createRng(seed * 419 + 3);
+    while (s.phase !== 'ended') {
+      const action = chooseAction(makeView(s, s.currentPlayer), 2, rng);
+      ({ state: s } = applyAction(s, action));
+    }
+    if (s.result.winner === 0 && s.result.payments[0] > 0) {
+      state3p = s;
+      break;
+    }
+  }
+  assert.ok(state3p, 'Expected a 3p game won by player 0');
+
+  store.startRound({ state: state3p, aiLevel: 3, roundId: 'settle-3p-1' });
+  const res1 = store.settleActiveGame();
+  assert.equal(res1.settled, true);
+  assert.deepEqual(res1.actualPayments, state3p.result.payments);
+  for (let i = 0; i < 3; i += 1) {
+    assert.equal(res1.data.nyang[i], STARTING_NYANG + state3p.result.payments[i]);
+  }
+  assert.equal(res1.data.stats.byPlayerCount[3][3].wins, 1);
+  assert.equal(res1.data.stats.byLevel[3].wins, 0);
+
+  // Double settle is a no-op
+  const res2 = store.settleActiveGame();
+  assert.equal(res2.settled, false);
+  assert.deepEqual(res2.data.nyang, res1.data.nyang);
+
+  // 2. 3p nagari with sidePayments still transfers immediate rewards
+  const base3p = createGame({ seed: 10, players: 3, firstPlayer: 1, pointValue: 100 });
+  const nagariWithSide = JSON.parse(JSON.stringify(base3p));
+  nagariWithSide.phase = 'ended';
+  nagariWithSide.sidePayments = [2000, -1000, -1000];
+  nagariWithSide.result = {
+    winner: null,
+    loser: null,
+    losers: [],
+    reason: 'nagari',
+    declaredBy: null,
+    autoStop: false,
+    baseScore: 0,
+    goCount: 0,
+    scoreBeforeMultipliers: 0,
+    winnerBreakdown: null,
+    breakdown: null,
+    perLoser: [],
+    loserBreakdown: null,
+    multipliers: [],
+    totalMultiplier: 1,
+    finalScore: 0,
+    pointValue: 100,
+    money: 0,
+    winPayments: [0, 0, 0],
+    sidePayments: [2000, -1000, -1000],
+    payments: [2000, -1000, -1000],
+    gobakPayer: null,
+    nextStakeMultiplier: 2,
+  };
+
+  const nyangBeforeNagari = store.getData().nyang.slice();
+  store.startRound({ state: nagariWithSide, aiLevel: 1, roundId: 'settle-3p-nagari-side' });
+  const resNagari = store.settleActiveGame();
+  assert.equal(resNagari.settled, true);
+  assert.equal(resNagari.data.nyang[0], nyangBeforeNagari[0] + 2000);
+  assert.equal(resNagari.data.nyang[1], nyangBeforeNagari[1] - 1000);
+  assert.equal(resNagari.data.nyang[2], nyangBeforeNagari[2] - 1000);
+  assert.equal(resNagari.data.stats.byPlayerCount[3][1].draws, 1);
+
+  // 3. 3p bankruptcy clamping prevents negative nyang while conserving total
+  const raw = JSON.parse(storage.getItem(STORAGE_KEY));
+  raw.nyang = [100000, 300, 50000];
+  storage.setItem(STORAGE_KEY, JSON.stringify(raw));
+
+  const storeClamp = createStore(storage);
+  const bigWin3p = JSON.parse(JSON.stringify(base3p));
+  bigWin3p.phase = 'ended';
+  bigWin3p.result = {
+    ...nagariWithSide.result,
+    winner: 0,
+    reason: 'stop',
+    money: 5000,
+    payments: [5000, -2500, -2500],
+    sidePayments: [0, 0, 0],
+    nextStakeMultiplier: 1,
+  };
+  storeClamp.startRound({ state: bigWin3p, aiLevel: 2, roundId: 'settle-3p-clamp' });
+  const resClamp = storeClamp.settleActiveGame();
+  assert.equal(resClamp.settled, true);
+  assert.deepEqual(resClamp.actualPayments, [2800, -300, -2500]);
+  assert.deepEqual(resClamp.data.nyang, [102800, 0, 47500]);
+
+  // prepareNewGameNyang(3) detects player 1 bankruptcy and resets all 3
+  assert.equal(storeClamp.prepareNewGameNyang(3), true);
+  assert.deepEqual(storeClamp.getData().nyang, [STARTING_NYANG, STARTING_NYANG, STARTING_NYANG]);
+});
+
+test('store manages per-player-count rule settings, presets, pointValue, and custom rules (max 5)', () => {
+  const storage = createMemoryStorage();
+  const store1 = createStore(storage);
+
+  // Separate presets for 2p and 3p
+  store1.applyPreset(3, 'gyeongsang');
+  store1.setPointValue(500);
+
+  const cfg2 = store1.getRuleConfig(2);
+  const cfg3 = store1.getRuleConfig(3);
+  assert.equal(cfg2.presetId, 'standard');
+  assert.equal(cfg2.rules.winScore, 7);
+  assert.equal(cfg2.rules.pibakMax, 7);
+  assert.equal(cfg3.presetId, 'gyeongsang');
+  assert.equal(cfg3.ruleName, '경상식');
+  assert.equal(cfg3.rules.winScore, 3);
+  assert.equal(cfg3.rules.pibakMax, 5);
+  assert.equal(cfg3.rules.choPigSsangpi, true);
+  assert.equal(cfg3.rules.biGodori, true);
+
+  // Changing an option switches name to "직접 설정"
+  store1.setRuleOption(3, 'danScore', 5);
+  const customEdited = store1.getRuleConfig(3);
+  assert.equal(customEdited.presetId, 'custom');
+  assert.equal(customEdited.ruleName, '직접 설정');
+  assert.equal(customEdited.rules.danScore, 5);
+
+  // Save custom rules up to MAX_CUSTOM_RULES (5)
+  const savedIds = [];
+  for (let i = 1; i <= MAX_CUSTOM_RULES; i += 1) {
+    const res = store1.saveCustomRule({ name: `우리 집 규칙 ${i}`, playerCount: 3 });
+    assert.equal(res.ok, true);
+    savedIds.push(res.item.id);
+  }
+  const overLimit = store1.saveCustomRule({ name: '초과 규칙', playerCount: 3 });
+  assert.equal(overLimit.ok, false);
+  assert.equal(overLimit.reason, 'limit');
+
+  // Empty name rejected
+  const emptyRes = store1.saveCustomRule({ name: '   ', playerCount: 3 });
+  assert.equal(emptyRes.ok, false);
+  assert.equal(emptyRes.reason, 'empty');
+
+  // Reload from storage and verify everything persisted
+  const store2 = createStore(storage);
+  const d2 = store2.getData();
+  assert.equal(d2.pointValue, 500);
+  assert.equal(d2.customRules.length, MAX_CUSTOM_RULES);
+  assert.equal(d2.ruleSettings[3].ruleName, '우리 집 규칙 5');
+
+  // Reset to standard, then load a saved custom rule, then delete it
+  store2.resetRulesToStandard(3);
+  assert.equal(store2.getRuleConfig(3).presetId, 'standard');
+  assert.equal(store2.getRuleConfig(3).rules.danScore, 3);
+
+  store2.applyCustomRule(3, savedIds[0]);
+  assert.equal(store2.getRuleConfig(3).ruleName, '우리 집 규칙 1');
+  assert.equal(store2.getRuleConfig(3).rules.danScore, 5);
+
+  store2.deleteCustomRule(savedIds[0]);
+  assert.equal(store2.getData().customRules.length, MAX_CUSTOM_RULES - 1);
+  assert.equal(store2.getRuleConfig(3).presetId, 'custom');
+  assert.equal(store2.getRuleConfig(3).ruleName, '직접 설정');
+
+  // resetAllRecords preserves rules, customRules, pointValue, playerCount
+  store2.setPlayerCount(3);
+  store2.resetAllRecords();
+  const afterReset = createStore(storage).getData();
+  assert.equal(afterReset.playerCount, 3);
+  assert.equal(afterReset.pointValue, 500);
+  assert.equal(afterReset.customRules.length, MAX_CUSTOM_RULES - 1);
+  assert.equal(afterReset.ruleSettings[3].rules.danScore, 5);
 });

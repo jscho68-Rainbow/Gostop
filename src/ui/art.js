@@ -1,14 +1,46 @@
 /**
  * 화투 그림.
- * 기본 48장은 assets/hwatu 의 SVG (CC BY-SA 4.0, CREDITS.md 참고), 보너스패 3장과 뒷면은 직접 그린 것.
+ * 기본 48장은 assets/hwatu 의 SVG (CC BY-SA 4.0, CREDITS.md 참고), 보너스패(최대 5장)와 뒷면은 직접 그린 것.
  */
 import { ALL_CARD_IDS, isBonusCard } from '../cards.js';
 
-const BONUS = {
-  'bonus-ssangpi-1': { value: 2, label: '쌍피', fill: '#d62d20' },
-  'bonus-ssangpi-2': { value: 2, label: '쌍피', fill: '#1583c4' },
-  'bonus-threepi': { value: 3, label: '쓰리피', fill: '#e0a500' },
-};
+export const BONUS_INFO = Object.freeze({
+  'bonus-ssangpi-1': Object.freeze({
+    value: 2,
+    label: '쌍피',
+    fill: '#d62d20',
+    name: '보너스 쌍피 (홍)',
+    description: '피 2장으로 치는 보너스패입니다.',
+  }),
+  'bonus-ssangpi-2': Object.freeze({
+    value: 2,
+    label: '쌍피',
+    fill: '#1583c4',
+    name: '보너스 쌍피 (청)',
+    description: '피 2장으로 치는 보너스패입니다.',
+  }),
+  'bonus-threepi': Object.freeze({
+    value: 3,
+    label: '쓰리피',
+    fill: '#e0a500',
+    name: '보너스 쓰리피',
+    description: '피 3장으로 치는 보너스패입니다.',
+  }),
+  'bonus-4': Object.freeze({
+    value: 2,
+    label: '쌍피',
+    fill: '#2a9d5c',
+    name: '보너스 쌍피 (녹)',
+    description: '보너스패 4장 이상 규칙에서 추가되는 쌍피입니다.',
+  }),
+  'bonus-5': Object.freeze({
+    value: 2,
+    label: '쌍피',
+    fill: '#8c45c6',
+    name: '보너스 쌍피 (자)',
+    description: '보너스패 5장 규칙에서 추가되는 쌍피입니다.',
+  }),
+});
 
 const imageUrl = (cardId) => `assets/hwatu/${cardId}.svg`;
 
@@ -38,8 +70,12 @@ function bonusSvg({ value, label, fill }) {
   );
 }
 
+export function getBonusInfo(cardId) {
+  return BONUS_INFO[cardId] || null;
+}
+
 export function cardSvg(cardId) {
-  if (BONUS[cardId]) return bonusSvg(BONUS[cardId]);
+  if (BONUS_INFO[cardId]) return bonusSvg(BONUS_INFO[cardId]);
   if (!ALL_CARD_IDS.includes(cardId)) {
     throw new Error(`Unhandled card id in art.js: ${String(cardId)}`);
   }

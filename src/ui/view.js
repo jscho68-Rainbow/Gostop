@@ -1,6 +1,13 @@
 import { getCard } from '../cards.js';
-import { evaluateCapturedScore, getBestBaseScore } from '../scoring.js';
-import { cardBackSvg, cardSvg } from './art.js';
+import {
+  DEFAULT_RULES,
+  PRESETS,
+  PRESET_DISCLAIMER,
+  RULE_OPTIONS,
+} from '../rules.js';
+import { getBestBaseScore, getBestBreakdown } from '../scoring.js';
+import { cardBackSvg, cardSvg, getBonusInfo } from './art.js';
+import { MAX_CUSTOM_RULES, VALID_POINT_VALUES } from './store.js';
 
 const LEVEL_NAMES = Object.freeze({
   1: '초보',
@@ -8,8 +15,21 @@ const LEVEL_NAMES = Object.freeze({
   3: '고수',
 });
 
+const PLAYER_NAMES = Object.freeze(['나', '달토끼', '별여우']);
+
+export function getPlayerName(playerIdx) {
+  return PLAYER_NAMES[playerIdx] || `상대 ${playerIdx}`;
+}
+
 function formatNyang(amount) {
   return `${Number(amount).toLocaleString('ko-KR')}냥`;
+}
+
+function formatSignedNyang(amount) {
+  const n = Number(amount) || 0;
+  if (n > 0) return `+${n.toLocaleString('ko-KR')}냥`;
+  if (n < 0) return `-${Math.abs(n).toLocaleString('ko-KR')}냥`;
+  return '0냥';
 }
 
 function escapeHtml(str) {
@@ -23,6 +43,8 @@ function escapeHtml(str) {
 function describeCard(cardId) {
   const card = getCard(cardId);
   if (card.isBonus) {
+    const info = getBonusInfo(cardId);
+    if (info?.name) return info.name;
     return card.piValue === 3 ? '보너스 쓰리피' : '보너스 쌍피';
   }
   if (card.type === 'gwang') {
@@ -85,7 +107,7 @@ function groupCaptured(capturedIds) {
   };
 }
 
-function renderCapturedZoneHtml(capturedIds) {
+function renderCapturedZoneHtml(capturedIds, { compact = false } = {}) {
   const groups = groupCaptured(capturedIds);
   const defs = [
     { key: 'gwang', label: '광', count: groups.gwang.length, cards: groups.gwang },
@@ -94,12 +116,11 @@ function renderCapturedZoneHtml(capturedIds) {
     { key: 'pi', label: '피', count: groups.piSum, cards: groups.pi },
   ];
 
-  // If any group needs 2 rows (> 5 cards), render that group in 2 clean stacked rows
-  // so cards remain readable without horizontal overflow on 360px screens.
+  // In compact mode (3p opponents), keep each group to 1 tight row so the board & hand never clip.
   return defs
     .map((group) => {
       const len = group.cards.length;
-      const useTwoRows = len > 5;
+      const useTwoRows = !compact && len > 5;
       const row1Count = useTwoRows ? Math.ceil(len / 2) : len;
       const row2Count = useTwoRows ? len - row1Count : 0;
 
@@ -169,7 +190,7 @@ function splitTablePiles(piles) {
   };
 }
 
-function renderTablePileHtml(pile, highlightMonths) {
+function renderTablePileHtml(pile, highlightMonths, playerCount) {
   const allCards = [...pile.cards, ...pile.bonusCards];
   const isTarget = highlightMonths.has(pile.month);
   const denom = Math.max(1, allCards.length - 1);
@@ -182,7 +203,12 @@ function renderTablePileHtml(pile, highlightMonths) {
 
   let badgeHtml = '';
   if (pile.ppukOwner !== null) {
-    const who = pile.ppukOwner === 0 ? '내 뻑' : '상대 뻑';
+    const who =
+      pile.ppukOwner === 0
+        ? '내 뻑'
+        : playerCount === 3
+          ? `${getPlayerName(pile.ppukOwner)} 뻑`
+          : '상대 뻑';
     badgeHtml = `<span class="table-pile-badge">${who}</span>`;
   }
 
@@ -210,6 +236,8 @@ function formatMultiplierChip(mult) {
       return `흔들기 ×${mult.factor}`;
     case 'bomb':
       return `폭탄 ×${mult.factor}`;
+    case 'threePairs':
+      return `세 쌍 ×${mult.factor}`;
     case 'stake':
       return `나가리 배수 ×${mult.factor}`;
     default:
@@ -273,11 +301,86 @@ function autoLabel(on) {
   return on ? '자동 ON' : '자동';
 }
 
+function groupRuleOptionsByCategory() {
+  const groups = [];
+  const map = new Map();
+  for (const opt of RULE_OPTIONS) {
+    let bucket = map.get(opt.category);
+    if (!bucket) {
+      bucket = { category: opt.category, options: [] };
+      map.set(opt.category, bucket);
+      groups.push(bucket);
+    }
+    bucket.options.push(opt);
+  }
+  return groups;
+}
+
+const RULE_OPTION_GROUPS = groupRuleOptionsByCategory();
+const RULE_OPTION_BY_KEY = Object.fromEntries(RULE_OPTIONS.map((o) => [o.key, o]));
+
+function getChoiceLabel(opt, value) {
+  const found = opt.choices.find((c) => c.value === value);
+  return found ? found.label : String(value);
+}
+
+function filterPresets(query) {
+  const q = String(query || '').trim().toLowerCase();
+  if (!q) return PRESETS;
+  return PRESETS.filter((preset) => {
+    if (preset.name.toLowerCase().includes(q)) return true;
+    if (preset.summary.toLowerCase().includes(q)) return true;
+    if (preset.notes && preset.notes.toLowerCase().includes(q)) return true;
+    return preset.regions.some((r) => r.toLowerCase().includes(q));
+  });
+}
+
+function renderPresetListHtml(query, activePresetId) {
+  const matches = filterPresets(query);
+  if (matches.length === 0) {
+    return `<div class="preset-empty">해당 지역 자료가 없습니다</div>`;
+  }
+
+  return matches
+    .map((preset) => {
+      const isSelected = activePresetId === preset.id;
+      const sourcesHtml = preset.sources
+        .map(
+          (src) =>
+            `<a href="${escapeHtml(src.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(src.title)}</a>`,
+        )
+        .join('');
+      const notesHtml = preset.notes
+        ? `<p class="preset-notes">${escapeHtml(preset.notes)}</p>`
+        : '';
+
+      return (
+        `<div class="preset-card${isSelected ? ' is-selected' : ''}">` +
+        `<div class="preset-card-head">` +
+        `<span class="preset-name">${escapeHtml(preset.name)}</span>` +
+        `<button type="button" class="ctrl-btn${isSelected ? ' ctrl-btn--auto is-on' : ''}" data-apply-preset="${escapeHtml(preset.id)}">${isSelected ? '적용 중' : '적용'}</button>` +
+        `</div>` +
+        `<div class="preset-summary">${escapeHtml(preset.summary)}</div>` +
+        `<details class="preset-details">` +
+        `<summary>해석 · 출처 보기</summary>` +
+        notesHtml +
+        `<div class="preset-sources">${sourcesHtml}</div>` +
+        `</details>` +
+        `</div>`
+      );
+    })
+    .join('');
+}
+
 export function createView(handlers) {
   const el = {
     app: document.getElementById('app'),
+    topToolbar: document.getElementById('top-toolbar'),
     oppInfo: document.getElementById('opp-info'),
     oppCaptured: document.getElementById('opp-captured'),
+    opp2Block: document.getElementById('opp2-block'),
+    opp2Info: document.getElementById('opp2-info'),
+    opp2Captured: document.getElementById('opp2-captured'),
     tableTop: document.getElementById('table-top'),
     tableMidLeft: document.getElementById('table-mid-left'),
     tableMidRight: document.getElementById('table-mid-right'),
@@ -294,8 +397,11 @@ export function createView(handlers) {
   };
 
   let toastTimer = null;
+  let presetSearchQuery = '';
+  let customRuleDraft = '';
+  let latestModel = null;
 
-  // Delegated click handling
+  // Delegated click handling on start screen
   el.startOverlay.addEventListener('click', (e) => {
     if (e.target.closest('[data-toggle-speed]')) {
       handlers.onToggleSpeed();
@@ -305,9 +411,18 @@ export function createView(handlers) {
       handlers.onToggleSound();
       return;
     }
+    const modeBtn = e.target.closest('[data-select-players]');
+    if (modeBtn) {
+      handlers.onSelectPlayerCount(Number(modeBtn.dataset.selectPlayers));
+      return;
+    }
     const levelBtn = e.target.closest('[data-select-level]');
     if (levelBtn) {
       handlers.onSelectLevel(Number(levelBtn.dataset.selectLevel));
+      return;
+    }
+    if (e.target.closest('[data-open-settings]')) {
+      handlers.onOpenSettings();
       return;
     }
     if (e.target.closest('[data-continue-game]')) {
@@ -349,7 +464,7 @@ export function createView(handlers) {
     }
   });
 
-  el.oppInfo.addEventListener('click', (e) => {
+  function handleTopControlsClick(e) {
     if (e.target.closest('[data-toggle-speed]')) {
       handlers.onToggleSpeed();
       return;
@@ -358,12 +473,22 @@ export function createView(handlers) {
       handlers.onToggleSound();
       return;
     }
-    if (e.target.closest('[data-restart-menu]')) {
-      handlers.onOpenStartMenu();
+    if (e.target.closest('[data-open-round-rules]')) {
+      handlers.onOpenRoundRules();
+      return;
     }
-  });
+    if (e.target.closest('[data-open-game-menu]') || e.target.closest('[data-restart-menu]')) {
+      handlers.onOpenGameMenu();
+    }
+  }
+
+  el.oppInfo.addEventListener('click', handleTopControlsClick);
+  if (el.topToolbar) {
+    el.topToolbar.addEventListener('click', handleTopControlsClick);
+  }
 
   function bindCapturedClick(zoneEl, playerIdx) {
+    if (!zoneEl) return;
     zoneEl.addEventListener('click', () => {
       handlers.onOpenCapturedViewer(playerIdx);
     });
@@ -376,11 +501,111 @@ export function createView(handlers) {
   }
   bindCapturedClick(el.myCaptured, 0);
   bindCapturedClick(el.oppCaptured, 1);
+  bindCapturedClick(el.opp2Captured, 2);
+
+  // Live search & draft input handling inside settings modal without breaking Korean IME focus
+  el.modalLayer.addEventListener('input', (e) => {
+    if (e.target.id === 'preset-search-input') {
+      presetSearchQuery = e.target.value;
+      const listEl = el.modalLayer.querySelector('#preset-list');
+      if (listEl && latestModel) {
+        const pc = latestModel.settingsPlayerCount;
+        const activePresetId = latestModel.ruleSettings?.[pc]?.presetId || 'standard';
+        listEl.innerHTML = renderPresetListHtml(presetSearchQuery, activePresetId);
+      }
+      return;
+    }
+    if (e.target.id === 'custom-rule-name-input') {
+      customRuleDraft = e.target.value;
+    }
+  });
+
+  el.modalLayer.addEventListener('keydown', (e) => {
+    if (e.target.id === 'custom-rule-name-input' && e.key === 'Enter') {
+      e.preventDefault();
+      const val = e.target.value;
+      const ok = handlers.onSaveCustomRule(val);
+      if (ok) customRuleDraft = '';
+    }
+  });
 
   el.modalLayer.addEventListener('click', (e) => {
-    // Allow backdrop click to close captured viewer or confirm cancel
     if (e.target === el.modalLayer) {
       handlers.onBackdropClose();
+      return;
+    }
+
+    // Settings modal actions
+    if (e.target.closest('[data-close-settings]')) {
+      handlers.onCloseSettings();
+      return;
+    }
+    const settingsPcTab = e.target.closest('[data-settings-pc]');
+    if (settingsPcTab) {
+      handlers.onSwitchSettingsPlayerCount(Number(settingsPcTab.dataset.settingsPc));
+      return;
+    }
+    const pointBtn = e.target.closest('[data-point-value]');
+    if (pointBtn) {
+      handlers.onSelectPointValue(Number(pointBtn.dataset.pointValue));
+      return;
+    }
+    if (e.target.closest('[data-reset-standard]')) {
+      handlers.onResetRulesToStandard();
+      return;
+    }
+    const applyPresetBtn = e.target.closest('[data-apply-preset]');
+    if (applyPresetBtn) {
+      handlers.onApplyPreset(applyPresetBtn.dataset.applyPreset);
+      return;
+    }
+    const ruleChoiceBtn = e.target.closest('[data-rule-key]');
+    if (ruleChoiceBtn) {
+      const key = ruleChoiceBtn.dataset.ruleKey;
+      const idx = Number(ruleChoiceBtn.dataset.ruleChoiceIdx);
+      const opt = RULE_OPTION_BY_KEY[key];
+      if (opt && opt.choices[idx]) {
+        handlers.onChangeRuleOption(key, opt.choices[idx].value);
+      }
+      return;
+    }
+    if (e.target.closest('[data-save-custom-rule]')) {
+      const inputEl = el.modalLayer.querySelector('#custom-rule-name-input');
+      const val = inputEl ? inputEl.value : customRuleDraft;
+      const ok = handlers.onSaveCustomRule(val);
+      if (ok) customRuleDraft = '';
+      return;
+    }
+    const applyCustomBtn = e.target.closest('[data-apply-custom-rule]');
+    if (applyCustomBtn) {
+      handlers.onApplyCustomRule(applyCustomBtn.dataset.applyCustomRule);
+      return;
+    }
+    const delCustomBtn = e.target.closest('[data-delete-custom-rule]');
+    if (delCustomBtn) {
+      handlers.onDeleteCustomRule(delCustomBtn.dataset.deleteCustomRule);
+      return;
+    }
+
+    // Game menu & active round rules actions
+    if (e.target.closest('[data-close-game-menu]')) {
+      handlers.onCloseGameMenu();
+      return;
+    }
+    if (e.target.closest('[data-open-round-rules]')) {
+      handlers.onOpenRoundRules();
+      return;
+    }
+    if (e.target.closest('[data-close-round-rules]')) {
+      handlers.onCloseRoundRules();
+      return;
+    }
+    if (e.target.closest('[data-back-to-game-menu]')) {
+      handlers.onOpenGameMenu();
+      return;
+    }
+    if (e.target.closest('[data-go-start-menu]')) {
+      handlers.onOpenStartMenu();
       return;
     }
 
@@ -452,21 +677,19 @@ export function createView(handlers) {
   }
 
   function updateSoundButtons(enabled) {
-    const startBtn = el.startOverlay.querySelector('[data-toggle-sound]');
-    if (startBtn) {
-      startBtn.classList.toggle('is-muted', !enabled);
-      startBtn.setAttribute('aria-pressed', String(enabled));
-      startBtn.setAttribute('aria-label', enabled ? '소리 끄기' : '소리 켜기');
-      startBtn.title = enabled ? '소리 켜짐' : '소리 꺼짐';
-      startBtn.textContent = enabled ? '🔊 소리 ON' : '🔇 소리 OFF';
-    }
-    const gameBtn = el.oppInfo.querySelector('[data-toggle-sound]');
-    if (gameBtn) {
-      gameBtn.classList.toggle('is-muted', !enabled);
-      gameBtn.setAttribute('aria-pressed', String(enabled));
-      gameBtn.setAttribute('aria-label', enabled ? '소리 끄기' : '소리 켜기');
-      gameBtn.title = enabled ? '소리 켜짐' : '소리 꺼짐';
-      gameBtn.textContent = enabled ? '🔊' : '🔇';
+    for (const btn of el.app.querySelectorAll('[data-toggle-sound]')) {
+      btn.classList.toggle('is-muted', !enabled);
+      btn.setAttribute('aria-pressed', String(enabled));
+      btn.setAttribute('aria-label', enabled ? '소리 끄기' : '소리 켜기');
+      btn.title = enabled ? '소리 켜짐' : '소리 꺼짐';
+      const verbose = el.startOverlay.contains(btn);
+      btn.textContent = verbose
+        ? enabled
+          ? '🔊 소리 ON'
+          : '🔇 소리 OFF'
+        : enabled
+          ? '🔊'
+          : '🔇';
     }
   }
 
@@ -475,7 +698,9 @@ export function createView(handlers) {
       btn.classList.toggle('is-fast', speed !== 'normal');
       btn.setAttribute('aria-label', speedTitle(speed));
       btn.title = speedTitle(speed);
-      btn.textContent = el.startOverlay.contains(btn) ? `속도 ${SPEED_LABELS[speed]}` : SPEED_LABELS[speed];
+      btn.textContent = el.startOverlay.contains(btn)
+        ? `속도 ${SPEED_LABELS[speed]}`
+        : SPEED_LABELS[speed];
     }
   }
 
@@ -500,6 +725,15 @@ export function createView(handlers) {
     }
     el.startOverlay.classList.remove('hidden');
 
+    const pc = appModel.playerCount === 3 ? 3 : 2;
+    const ruleCfg = appModel.ruleSettings?.[pc] || {
+      presetId: 'standard',
+      ruleName: '표준',
+      rules: DEFAULT_RULES(pc),
+    };
+    const activeRules = ruleCfg.rules || DEFAULT_RULES(pc);
+    const handCount = pc === 3 ? 7 : 10;
+
     const levels = [1, 2, 3];
     const levelButtons = levels
       .map((lv) => {
@@ -513,9 +747,10 @@ export function createView(handlers) {
       .join('');
 
     const stats = appModel.stats;
+    const pcStats = stats.byPlayerCount?.[pc] || stats.byLevel;
     const levelCells = levels
       .map((lv) => {
-        const rec = stats.byLevel[lv] || { wins: 0, losses: 0, draws: 0 };
+        const rec = pcStats[lv] || { wins: 0, losses: 0, draws: 0 };
         return (
           `<div class="stats-lv-cell">` +
           `<span class="stats-lv-title">Lv.${lv} ${LEVEL_NAMES[lv]}</span>` +
@@ -524,6 +759,18 @@ export function createView(handlers) {
         );
       })
       .join('');
+
+    const balanceRowHtml =
+      pc === 3
+        ? `<div class="stats-balance-row stats-balance-row--3p">` +
+          `<span>나 ${formatNyang(appModel.nyang[0])}</span>` +
+          `<span>달토끼 ${formatNyang(appModel.nyang[1])}</span>` +
+          `<span>별여우 ${formatNyang(appModel.nyang[2])}</span>` +
+          `</div>`
+        : `<div class="stats-balance-row">` +
+          `<span>나 ${formatNyang(appModel.nyang[0])}</span>` +
+          `<span>달토끼 ${formatNyang(appModel.nyang[1])}</span>` +
+          `</div>`;
 
     const stakeNote =
       appModel.nextStakeMultiplier > 1
@@ -535,89 +782,150 @@ export function createView(handlers) {
         ? ` · 시드 ${escapeHtml(appModel.urlSeed)}`
         : '';
 
-    const balanceResetNote =
-      appModel.nyang[0] <= 0 || appModel.nyang[1] <= 0 ? ' (새 게임 시 10만냥 초기화)' : '';
+    const anyActiveBankrupt = appModel.nyang.slice(0, pc).some((v) => v <= 0);
+    const balanceResetNote = anyActiveBankrupt ? ' (새 게임 시 10만냥 초기화)' : '';
+
+    const inProgPc = appModel.inProgressPlayerCount || 2;
+    const inProgLabel = `${inProgPc}인 · 레벨 ${appModel.inProgressLevel} (${LEVEL_NAMES[appModel.inProgressLevel] || ''}) 진행 중`;
 
     const ctaHtml = appModel.hasInProgressGame
       ? `<button type="button" class="btn-primary start-cta" data-continue-game="1">` +
         `이어하기` +
-        `<span class="start-cta-sub">레벨 ${appModel.inProgressLevel} (${LEVEL_NAMES[appModel.inProgressLevel]}) 진행 중</span>` +
+        `<span class="start-cta-sub">${escapeHtml(inProgLabel)}</span>` +
         `</button>` +
         `<button type="button" class="btn-secondary start-cta" data-start-game="1">새 게임</button>`
       : `<button type="button" class="btn-primary start-cta" data-start-game="1">게임 시작</button>`;
 
     el.startOverlay.innerHTML =
       `<div class="start-top-bar">${speedButtonHtml(appModel.animSpeed, true)}${soundButtonHtml(appModel.soundEnabled, true)}</div>` +
+      `<div class="start-inner">` +
       moonLogoSvg() +
       `<h1 class="start-title">달빛 맞고</h1>` +
-      `<p class="start-sub">밤하늘 아래 컴퓨터와 겨루는 한 판 맞고</p>` +
+      `<p class="start-sub">밤하늘 아래 컴퓨터와 겨루는 ${pc === 3 ? '3인 고스톱' : '한 판 맞고'}</p>` +
       `<div class="stats-card">` +
-      `<div class="stats-balance-row">` +
-      `<span>나 ${formatNyang(appModel.nyang[0])}</span>` +
-      `<span>달토끼 ${formatNyang(appModel.nyang[1])}</span>` +
-      `</div>` +
+      balanceRowHtml +
       `<div class="stats-highlights">` +
       `<div class="stats-hl-box"><span class="stats-hl-label">현재 연승</span><span class="stats-hl-val">${stats.currentStreak}연승</span></div>` +
       `<div class="stats-hl-box"><span class="stats-hl-label">최고 연승</span><span class="stats-hl-val">${stats.bestStreak}연승</span></div>` +
       `<div class="stats-hl-box"><span class="stats-hl-label">최고 획득</span><span class="stats-hl-val">${formatNyang(stats.maxWinNyang)}</span></div>` +
       `</div>` +
+      `<div class="stats-mode-tag">${pc}인 전적</div>` +
       `<div class="stats-level-grid">${levelCells}</div>` +
+      `</div>` +
+      `<div class="mode-picker">` +
+      `<div class="level-picker-label">인원 선택</div>` +
+      `<div class="mode-options">` +
+      `<button type="button" class="mode-btn${pc === 2 ? ' is-selected' : ''}" data-select-players="2"><strong>2인 맞고</strong><span>달토끼와 1:1</span></button>` +
+      `<button type="button" class="mode-btn${pc === 3 ? ' is-selected' : ''}" data-select-players="3"><strong>3인 고스톱</strong><span>달토끼 · 별여우</span></button>` +
+      `</div>` +
       `</div>` +
       `<div class="level-picker">` +
       `<div class="level-picker-label">상대 실력 선택</div>` +
       `<div class="level-options">${levelButtons}</div>` +
       `</div>` +
-      `<div class="start-rules">점당 100냥${stakeNote}${balanceResetNote}${seedNote}</div>` +
+      `<div class="settings-entry">` +
+      `<button type="button" class="btn-secondary settings-open-btn" data-open-settings="1">게임 설정</button>` +
+      `<div class="current-rule-label">현재 규칙: ${escapeHtml(ruleCfg.ruleName)}</div>` +
+      `</div>` +
+      `<div class="start-rules">점당 ${formatNyang(appModel.pointValue)} · 손패 ${handCount}장 · ${activeRules.winScore}점 나기${stakeNote}${balanceResetNote}${seedNote}</div>` +
       `<div class="start-actions">${ctaHtml}</div>` +
       `<button type="button" class="start-reset-btn" data-reset-records="1">기록 초기화</button>` +
       `<p class="start-credit">화투 그림: Marcus Richert (Louie Mantia, Jr. 원화 바탕) · ` +
       `<a href="https://commons.wikimedia.org/wiki/Category:SVG_Hwatu" target="_blank" rel="noopener">Wikimedia Commons</a> · ` +
-      `<a href="https://creativecommons.org/licenses/by-sa/4.0/deed.ko" target="_blank" rel="noopener">CC BY-SA 4.0</a></p>`;
+      `<a href="https://creativecommons.org/licenses/by-sa/4.0/deed.ko" target="_blank" rel="noopener">CC BY-SA 4.0</a></p>` +
+      `</div>`;
+  }
+
+  function renderOpponentRowHtml(appModel, playerIdx, player, score, isCompact3p) {
+    const specials = [];
+    if (player.shakeCount > 0) specials.push(`흔들×${player.shakeCount}`);
+    if (player.bombCount > 0) specials.push(`폭탄×${player.bombCount}`);
+    if (player.ppukCount > 0) specials.push(`${player.ppukCount}뻑`);
+
+    const name = getPlayerName(playerIdx);
+    const levelBadge = isCompact3p
+      ? ''
+      : `<span class="badge badge--level">Lv.${appModel.roundLevel}</span>`;
+
+    const handPillHtml =
+      `<span class="opp-hand-pill" data-player-hand="${playerIdx}" title="${escapeHtml(name)} 남은 손패">` +
+      `<span class="opp-hand-icon">${cardBackSvg()}</span>` +
+      `<span>${player.hand.length}장</span>` +
+      `</span>`;
+
+    const controlsHtml = isCompact3p
+      ? ''
+      : speedButtonHtml(appModel.animSpeed, false) +
+        soundButtonHtml(appModel.soundEnabled, false) +
+        `<button type="button" class="ctrl-btn ctrl-btn--ghost" data-open-game-menu="1" title="게임 메뉴">메뉴</button>`;
+
+    return (
+      `<div class="info-primary">` +
+      `<span class="player-name">${escapeHtml(name)}</span>` +
+      levelBadge +
+      `<span class="nyang-text">${formatNyang(appModel.nyang[playerIdx])}</span>` +
+      `<span class="badge badge--score">${score}점</span>` +
+      (player.goCount > 0 ? `<span class="badge badge--go">${player.goCount}고</span>` : '') +
+      specials.map((s) => `<span class="badge badge--special">${s}</span>`).join('') +
+      `</div>` +
+      `<div class="info-right">${handPillHtml}${controlsHtml}</div>`
+    );
   }
 
   function renderGame(appModel) {
+    latestModel = appModel;
     const state = appModel.gameState;
     renderStartScreen(appModel);
     if (!state) {
+      el.app.classList.remove('is-3p');
+      el.topToolbar?.classList.add('hidden');
+      el.opp2Block?.classList.add('hidden');
       renderModal(appModel);
       return;
     }
 
+    const playerCount = state.players.length;
+    const is3p = playerCount === 3;
+    const rules = state.rules || DEFAULT_RULES(playerCount);
+
+    el.app.classList.toggle('is-3p', is3p);
+    el.topToolbar?.classList.toggle('hidden', !is3p);
+    el.opp2Block?.classList.toggle('hidden', !is3p);
+
+    if (is3p && el.topToolbar) {
+      el.topToolbar.innerHTML =
+        `<div class="top-toolbar-left">` +
+        `<span class="top-toolbar-title">3인 고스톱 · Lv.${appModel.roundLevel}</span>` +
+        `<button type="button" class="rule-chip-btn" data-open-round-rules="1" title="이번 판 규칙 보기">${escapeHtml(appModel.roundRuleName || '표준')}</button>` +
+        `</div>` +
+        `<div class="info-right">` +
+        speedButtonHtml(appModel.animSpeed, false) +
+        soundButtonHtml(appModel.soundEnabled, false) +
+        `<button type="button" class="ctrl-btn ctrl-btn--ghost" data-open-game-menu="1" title="게임 메뉴">메뉴</button>` +
+        `</div>`;
+    }
+
     const me = state.players[0];
-    const opp = state.players[1];
-    const myScore = getBestBaseScore(me.captured);
-    const oppScore = getBestBaseScore(opp.captured);
+    const opp1 = state.players[1];
+    const myScore = getBestBaseScore(me.captured, rules);
+    const opp1Score = getBestBaseScore(opp1.captured, rules);
     const isMyTurn = state.phase !== 'ended' && state.currentPlayer === 0;
-    const isOppTurn = state.phase !== 'ended' && state.currentPlayer === 1;
+    const isOpp1Turn = state.phase !== 'ended' && state.currentPlayer === 1;
 
-    // 1. Opponent Info (never exposes opponent hand card IDs)
-    el.oppInfo.classList.toggle('is-active', isOppTurn);
-    const oppSpecials = [];
-    if (opp.shakeCount > 0) oppSpecials.push(`흔들×${opp.shakeCount}`);
-    if (opp.bombCount > 0) oppSpecials.push(`폭탄×${opp.bombCount}`);
-    if (opp.ppukCount > 0) oppSpecials.push(`${opp.ppukCount}뻑`);
+    // 1. Opponent 1 (달토끼) Info & Captured (never exposes opponent hand card IDs)
+    el.oppInfo.classList.toggle('is-active', isOpp1Turn);
+    el.oppInfo.innerHTML = renderOpponentRowHtml(appModel, 1, opp1, opp1Score, is3p);
+    el.oppCaptured.innerHTML = renderCapturedZoneHtml(opp1.captured, { compact: is3p });
 
-    el.oppInfo.innerHTML =
-      `<div class="info-primary">` +
-      `<span class="player-name">달토끼</span>` +
-      `<span class="badge badge--level">Lv.${appModel.roundLevel}</span>` +
-      `<span class="nyang-text">${formatNyang(appModel.nyang[1])}</span>` +
-      `<span class="badge badge--score">${oppScore}점</span>` +
-      (opp.goCount > 0 ? `<span class="badge badge--go">${opp.goCount}고</span>` : '') +
-      oppSpecials.map((s) => `<span class="badge badge--special">${s}</span>`).join('') +
-      `</div>` +
-      `<div class="info-right">` +
-      `<span class="opp-hand-pill" title="상대 남은 손패">` +
-      `<span class="opp-hand-icon">${cardBackSvg()}</span>` +
-      `<span>${opp.hand.length}장</span>` +
-      `</span>` +
-      speedButtonHtml(appModel.animSpeed, false) +
-      soundButtonHtml(appModel.soundEnabled, false) +
-      `<button type="button" class="ctrl-btn ctrl-btn--ghost" data-restart-menu="1" title="처음 화면">메뉴</button>` +
-      `</div>`;
-
-    // 2. Opponent Captured
-    el.oppCaptured.innerHTML = renderCapturedZoneHtml(opp.captured);
+    // 2. Opponent 2 (별여우) in 3p mode
+    if (is3p && el.opp2Info && el.opp2Captured) {
+      const opp2 = state.players[2];
+      const opp2Score = getBestBaseScore(opp2.captured, rules);
+      const isOpp2Turn = state.phase !== 'ended' && state.currentPlayer === 2;
+      el.opp2Info.classList.toggle('is-active', isOpp2Turn);
+      el.opp2Info.innerHTML = renderOpponentRowHtml(appModel, 2, opp2, opp2Score, true);
+      el.opp2Captured.innerHTML = renderCapturedZoneHtml(opp2.captured, { compact: true });
+    }
 
     // 3. Table & Center Deck
     const tableMonths = new Set(state.table.map((p) => p.month));
@@ -632,15 +940,17 @@ export function createView(handlers) {
     }
 
     const split = splitTablePiles(state.table);
-    el.tableTop.innerHTML = split.top.map((p) => renderTablePileHtml(p, myMatchingMonths)).join('');
+    el.tableTop.innerHTML = split.top
+      .map((p) => renderTablePileHtml(p, myMatchingMonths, playerCount))
+      .join('');
     el.tableMidLeft.innerHTML = split.midLeft
-      .map((p) => renderTablePileHtml(p, myMatchingMonths))
+      .map((p) => renderTablePileHtml(p, myMatchingMonths, playerCount))
       .join('');
     el.tableMidRight.innerHTML = split.midRight
-      .map((p) => renderTablePileHtml(p, myMatchingMonths))
+      .map((p) => renderTablePileHtml(p, myMatchingMonths, playerCount))
       .join('');
     el.tableBottom.innerHTML = split.bottom
-      .map((p) => renderTablePileHtml(p, myMatchingMonths))
+      .map((p) => renderTablePileHtml(p, myMatchingMonths, playerCount))
       .join('');
 
     const deckLen = state.deck.length;
@@ -663,12 +973,13 @@ export function createView(handlers) {
       `</div>`;
 
     // 4. My Captured
-    el.myCaptured.innerHTML = renderCapturedZoneHtml(me.captured);
+    el.myCaptured.innerHTML = renderCapturedZoneHtml(me.captured, { compact: false });
 
     // 5. My Info & Controls
     el.myInfo.classList.toggle('is-active', isMyTurn);
     const legal = appModel.myLegalActions;
-    const canHumanAct = !appModel.isAnimating && isMyTurn && state.phase === 'play' && !appModel.autoPlay;
+    const canHumanAct =
+      !appModel.isAnimating && isMyTurn && state.phase === 'play' && !appModel.autoPlay;
 
     const bombMonths = canHumanAct
       ? legal.filter((a) => a.type === 'bomb').map((a) => a.month)
@@ -679,6 +990,7 @@ export function createView(handlers) {
     if (me.shakeCount > 0) mySpecials.push(`흔들×${me.shakeCount}`);
     if (me.bombCount > 0) mySpecials.push(`폭탄×${me.bombCount}`);
     if (me.ppukCount > 0) mySpecials.push(`${me.ppukCount}뻑`);
+    if (rules.threePairs && me.hasThreePairs) mySpecials.push('세쌍×3');
 
     const bombButtonsHtml = bombMonths
       .map(
@@ -736,9 +1048,7 @@ export function createView(handlers) {
           const markerHtml = isMatch
             ? `<span class="hand-match-marker" aria-hidden="true">★</span>`
             : '';
-          const tagHtml = canShake
-            ? `<span class="hand-card-tag">흔들</span>`
-            : '';
+          const tagHtml = canShake ? `<span class="hand-card-tag">흔들</span>` : '';
 
           return (
             `<button type="button" class="${classes.join(' ')}" data-card-id="${id}"${canHumanAct ? '' : ' disabled'} title="${escapeHtml(describeCard(id))}">` +
@@ -788,6 +1098,12 @@ export function createView(handlers) {
       return;
     }
 
+    // 2. Settings modal (opened from start screen)
+    if (appModel.showSettings) {
+      renderSettingsModal(appModel);
+      return;
+    }
+
     const state = appModel.gameState;
     if (!state || appModel.showStart || appModel.isAnimating) {
       el.modalLayer.classList.add('hidden');
@@ -795,19 +1111,33 @@ export function createView(handlers) {
       return;
     }
 
-    // 2. Captured full-view modal
-    if (appModel.viewingCapturedPlayer === 0 || appModel.viewingCapturedPlayer === 1) {
+    // 3. Active round rules modal / Game menu modal
+    if (appModel.showRoundRules) {
+      renderRoundRulesModal(appModel);
+      return;
+    }
+    if (appModel.showGameMenu) {
+      renderGameMenuModal(appModel);
+      return;
+    }
+
+    // 4. Captured full-view modal
+    if (
+      appModel.viewingCapturedPlayer !== null &&
+      appModel.viewingCapturedPlayer >= 0 &&
+      appModel.viewingCapturedPlayer < state.players.length
+    ) {
       renderCapturedViewerModal(state, appModel.viewingCapturedPlayer);
       return;
     }
 
-    // 3. Result modal (shown after animation ends, even if autoPlay was ON)
+    // 5. Result modal (shown after animation ends, even if autoPlay was ON)
     if (state.phase === 'ended' && state.result) {
       renderResultModal(appModel);
       return;
     }
 
-    // 4. Human interactive modals (hidden while autoPlay is ON)
+    // 6. Human interactive modals (hidden while autoPlay is ON)
     if (!appModel.autoPlay && state.currentPlayer === 0) {
       if (appModel.pendingShakeCardId) {
         renderShakeModal(state, appModel.pendingShakeCardId);
@@ -829,14 +1159,202 @@ export function createView(handlers) {
     el.modalLayer.innerHTML = '';
   }
 
+  function renderSettingsModal(appModel) {
+    const prevScroll = el.modalLayer.querySelector('.settings-body')?.scrollTop ?? 0;
+    const pc = appModel.settingsPlayerCount === 3 ? 3 : 2;
+    const cfg = appModel.ruleSettings?.[pc] || {
+      presetId: 'standard',
+      ruleName: '표준',
+      rules: DEFAULT_RULES(pc),
+    };
+    const rules = cfg.rules || DEFAULT_RULES(pc);
+    const customRules = Array.isArray(appModel.customRules) ? appModel.customRules : [];
+
+    const pointButtonsHtml = VALID_POINT_VALUES.map((val) => {
+      const selected = appModel.pointValue === val ? ' is-selected' : '';
+      return `<button type="button" class="choice-pill${selected}" data-point-value="${val}">${formatNyang(val)}</button>`;
+    }).join('');
+
+    const customListHtml =
+      customRules.length === 0
+        ? `<div class="cap-viewer-empty">저장된 우리 집 규칙이 없습니다.</div>`
+        : customRules
+            .map((item) => {
+              const isSelected = cfg.presetId === item.id;
+              return (
+                `<div class="custom-rule-item${isSelected ? ' is-selected' : ''}">` +
+                `<div class="custom-rule-meta">` +
+                `<span class="badge badge--level">${item.playerCount}인</span>` +
+                `<span class="custom-rule-name">${escapeHtml(item.name)}</span>` +
+                `</div>` +
+                `<div class="custom-rule-actions">` +
+                `<button type="button" class="ctrl-btn${isSelected ? ' ctrl-btn--auto is-on' : ''}" data-apply-custom-rule="${escapeHtml(item.id)}">${isSelected ? '적용 중' : '불러오기'}</button>` +
+                `<button type="button" class="ctrl-btn ctrl-btn--ghost" data-delete-custom-rule="${escapeHtml(item.id)}">삭제</button>` +
+                `</div>` +
+                `</div>`
+              );
+            })
+            .join('');
+
+    const customMsgHtml = appModel.settingsMessage
+      ? `<div class="custom-rule-msg">${escapeHtml(appModel.settingsMessage)}</div>`
+      : '';
+
+    const detailGroupsHtml = RULE_OPTION_GROUPS.map((group) => {
+      const optsHtml = group.options
+        .map((opt) => {
+          const currentVal = rules[opt.key];
+          const choicesHtml = opt.choices
+            .map((choice, idx) => {
+              const selected = currentVal === choice.value ? ' is-selected' : '';
+              return `<button type="button" class="choice-pill${selected}" data-rule-key="${escapeHtml(opt.key)}" data-rule-choice-idx="${idx}">${escapeHtml(choice.label)}</button>`;
+            })
+            .join('');
+          return (
+            `<div class="rule-opt-card">` +
+            `<div class="rule-opt-name">${escapeHtml(opt.name)}</div>` +
+            `<div class="rule-opt-desc">${escapeHtml(opt.description)}</div>` +
+            `<div class="rule-opt-choices">${choicesHtml}</div>` +
+            `</div>`
+          );
+        })
+        .join('');
+      return (
+        `<div class="rule-cat-block">` +
+        `<div class="rule-cat-title">${escapeHtml(group.category)}</div>` +
+        optsHtml +
+        `</div>`
+      );
+    }).join('');
+
+    el.modalLayer.classList.remove('hidden');
+    el.modalLayer.innerHTML =
+      `<div class="modal-card modal-card--settings">` +
+      `<div class="settings-header">` +
+      `<div class="settings-header-top">` +
+      `<div class="modal-title">게임 설정</div>` +
+      `<button type="button" class="ctrl-btn ctrl-btn--ghost" data-close-settings="1">닫기</button>` +
+      `</div>` +
+      `<div class="settings-pc-tabs">` +
+      `<button type="button" class="settings-pc-tab${pc === 2 ? ' is-active' : ''}" data-settings-pc="2">2인 맞고 규칙</button>` +
+      `<button type="button" class="settings-pc-tab${pc === 3 ? ' is-active' : ''}" data-settings-pc="3">3인 고스톱 규칙</button>` +
+      `</div>` +
+      `<div class="settings-active-row">` +
+      `<span class="settings-active-name">현재 규칙: ${escapeHtml(cfg.ruleName)}</span>` +
+      `<button type="button" class="ctrl-btn" data-reset-standard="1">표준으로</button>` +
+      `</div>` +
+      `<div class="settings-notice">설정 변경은 <strong>다음 새 판부터</strong> 적용됩니다. 진행 중인 판은 시작할 때의 규칙을 유지합니다.</div>` +
+      `</div>` +
+      `<div class="settings-body">` +
+      `<div class="settings-section">` +
+      `<div class="settings-section-title"><span>점당 금액</span><span class="settings-section-sub">공통 적용</span></div>` +
+      `<div class="point-options">${pointButtonsHtml}</div>` +
+      `</div>` +
+      `<div class="settings-section">` +
+      `<div class="settings-section-title"><span>우리 집 규칙</span><span class="settings-section-sub">${customRules.length}/${MAX_CUSTOM_RULES}</span></div>` +
+      `<div class="custom-rule-form">` +
+      `<input id="custom-rule-name-input" type="text" class="text-input" maxlength="20" placeholder="규칙 이름 입력 (예: 우리 집 규칙)" value="${escapeHtml(customRuleDraft)}" />` +
+      `<button type="button" class="ctrl-btn" data-save-custom-rule="1">저장</button>` +
+      `</div>` +
+      customMsgHtml +
+      `<div class="custom-rule-list">${customListHtml}</div>` +
+      `</div>` +
+      `<div class="settings-section">` +
+      `<div class="settings-section-title"><span>지역 규칙</span><span class="settings-section-sub">${pc}인 기본값 바탕</span></div>` +
+      `<div class="preset-disclaimer">${escapeHtml(PRESET_DISCLAIMER)}</div>` +
+      `<input id="preset-search-input" type="search" class="text-input preset-search" placeholder="지역·이름·규칙 검색 (예: 경상, 부산, 특피)" value="${escapeHtml(presetSearchQuery)}" />` +
+      `<div id="preset-list" class="preset-list">${renderPresetListHtml(presetSearchQuery, cfg.presetId)}</div>` +
+      `</div>` +
+      `<div class="settings-section">` +
+      `<div class="settings-section-title"><span>세부 규칙</span><span class="settings-section-sub">변경 시 '직접 설정'</span></div>` +
+      detailGroupsHtml +
+      `</div>` +
+      `</div>` +
+      `<div class="modal-btn-row" style="margin-top:8px;flex:0 0 auto">` +
+      `<button type="button" class="btn-primary" data-close-settings="1">완료</button>` +
+      `</div>` +
+      `</div>`;
+
+    const bodyEl = el.modalLayer.querySelector('.settings-body');
+    if (bodyEl) {
+      bodyEl.scrollTop = prevScroll;
+    }
+  }
+
+  function renderGameMenuModal(appModel) {
+    const state = appModel.gameState;
+    const pc = state.players.length;
+    el.modalLayer.classList.remove('hidden');
+    el.modalLayer.innerHTML =
+      `<div class="modal-card">` +
+      `<div class="modal-title">게임 메뉴</div>` +
+      `<p class="modal-sub">${pc === 3 ? '3인 고스톱' : '2인 맞고'} · 레벨 ${appModel.roundLevel} (${LEVEL_NAMES[appModel.roundLevel] || ''}) · ${escapeHtml(appModel.roundRuleName || '표준')}</p>` +
+      `<div class="game-menu-actions">` +
+      `<button type="button" class="btn-secondary" data-open-round-rules="1">이번 판 규칙 보기</button>` +
+      `<button type="button" class="btn-secondary" data-go-start-menu="1">처음 화면으로</button>` +
+      `<button type="button" class="btn-primary" data-close-game-menu="1">계속하기</button>` +
+      `</div>` +
+      `</div>`;
+  }
+
+  function renderRoundRulesModal(appModel) {
+    const state = appModel.gameState;
+    const pc = state.players.length;
+    const rules = state.rules || DEFAULT_RULES(pc);
+    const defaults = DEFAULT_RULES(pc);
+
+    const groupsHtml = RULE_OPTION_GROUPS.map((group) => {
+      const rowsHtml = group.options
+        .map((opt) => {
+          const val = rules[opt.key];
+          const isModified = val !== defaults[opt.key];
+          return (
+            `<div class="round-rule-row${isModified ? ' is-modified' : ''}">` +
+            `<span class="round-rule-key">${escapeHtml(opt.name)}</span>` +
+            `<span class="round-rule-val">${escapeHtml(getChoiceLabel(opt, val))}</span>` +
+            `</div>`
+          );
+        })
+        .join('');
+      return (
+        `<div class="rule-cat-block">` +
+        `<div class="rule-cat-title">${escapeHtml(group.category)}</div>` +
+        rowsHtml +
+        `</div>`
+      );
+    }).join('');
+
+    el.modalLayer.classList.remove('hidden');
+    el.modalLayer.innerHTML =
+      `<div class="modal-card modal-card--settings">` +
+      `<div class="settings-header">` +
+      `<div class="settings-header-top">` +
+      `<div class="modal-title">이번 판 규칙</div>` +
+      `<button type="button" class="ctrl-btn ctrl-btn--ghost" data-close-round-rules="1">닫기</button>` +
+      `</div>` +
+      `<div class="round-rules-meta">` +
+      `<span class="chip">${pc === 3 ? '3인 고스톱' : '2인 맞고'}</span>` +
+      `<span class="chip">${escapeHtml(appModel.roundRuleName || '표준')}</span>` +
+      `<span class="chip">점당 ${formatNyang(state.pointValue)}</span>` +
+      `</div>` +
+      `</div>` +
+      `<div class="settings-body">${groupsHtml}</div>` +
+      `<div class="modal-btn-row" style="margin-top:8px;flex:0 0 auto">` +
+      `<button type="button" class="btn-secondary" data-back-to-game-menu="1">메뉴로</button>` +
+      `<button type="button" class="btn-primary" data-close-round-rules="1">닫기</button>` +
+      `</div>` +
+      `</div>`;
+  }
+
   function renderForfeitConfirmModal(appModel) {
     const lv = appModel.inProgressLevel ?? appModel.roundLevel;
     const lvName = LEVEL_NAMES[lv] || '';
+    const pc = appModel.inProgressPlayerCount || 2;
     el.modalLayer.classList.remove('hidden');
     el.modalLayer.innerHTML =
       `<div class="modal-card">` +
       `<div class="modal-title">새 게임을 시작할까요?</div>` +
-      `<p class="modal-sub">진행 중인 판(<strong>레벨 ${lv} ${lvName}</strong>)을 포기하면 해당 레벨 전적에 <strong>1패</strong>가 기록되고 연승이 초기화됩니다.<br/>(보유 냥은 변하지 않습니다)</p>` +
+      `<p class="modal-sub">진행 중인 판(<strong>${pc}인 · 레벨 ${lv} ${lvName}</strong>)을 포기하면 해당 전적에 <strong>1패</strong>가 기록되고 연승이 초기화됩니다.<br/>(보유 냥은 변하지 않습니다)</p>` +
       `<div class="modal-btn-row">` +
       `<button type="button" class="btn-secondary" data-confirm-action="cancel">취소</button>` +
       `<button type="button" class="btn-danger" data-confirm-action="forfeitNewGame">포기하고 새 게임</button>` +
@@ -849,7 +1367,7 @@ export function createView(handlers) {
     el.modalLayer.innerHTML =
       `<div class="modal-card">` +
       `<div class="modal-title">기록 초기화</div>` +
-      `<p class="modal-sub">레벨별 승·패·나가리, 연승, 최고 획득 냥, 보유 냥 및 진행 중인 판이 모두 초기 상태로 돌아갑니다.</p>` +
+      `<p class="modal-sub">인원·레벨별 승·패·나가리, 연승, 최고 획득 냥, 보유 냥 및 진행 중인 판이 모두 초기 상태로 돌아갑니다.<br/>(규칙 설정은 유지됩니다)</p>` +
       `<div class="modal-btn-row">` +
       `<button type="button" class="btn-secondary" data-confirm-action="cancel">취소</button>` +
       `<button type="button" class="btn-danger" data-confirm-action="resetRecords">초기화</button>` +
@@ -860,7 +1378,8 @@ export function createView(handlers) {
   function renderCapturedViewerModal(state, playerIdx) {
     const player = state.players[playerIdx];
     const groups = groupCaptured(player.captured);
-    const ownerTitle = playerIdx === 0 ? '내 먹은 패' : '달토끼 먹은 패';
+    const ownerTitle =
+      playerIdx === 0 ? '내 먹은 패' : `${getPlayerName(playerIdx)} 먹은 패`;
 
     const sections = [
       { label: '광', summary: `${groups.gwang.length}장`, cards: groups.gwang },
@@ -898,7 +1417,7 @@ export function createView(handlers) {
     el.modalLayer.innerHTML =
       `<div class="modal-card modal-card--wide">` +
       `<div class="cap-viewer-header">` +
-      `<div class="modal-title">${ownerTitle} (${player.captured.length}장)</div>` +
+      `<div class="modal-title">${escapeHtml(ownerTitle)} (${player.captured.length}장)</div>` +
       `<button type="button" class="ctrl-btn ctrl-btn--ghost" data-close-captured="1">닫기</button>` +
       `</div>` +
       sectionsHtml +
@@ -962,12 +1481,10 @@ export function createView(handlers) {
   }
 
   function renderGoStopModal(state) {
+    const playerCount = state.players.length;
+    const rules = state.rules || DEFAULT_RULES(playerCount);
     const me = state.players[0];
-    const opp = state.players[1];
-    const asYeol = evaluateCapturedScore(me.captured, 'yeol');
-    const asPi = evaluateCapturedScore(me.captured, 'pi');
-    const best = asPi.baseScore > asYeol.baseScore ? asPi : asYeol;
-    const oppScore = getBestBaseScore(opp.captured);
+    const best = getBestBreakdown(me.captured, rules);
 
     const chips = [];
     if (best.gwang > 0) chips.push(`광 ${best.gwang}점`);
@@ -978,9 +1495,26 @@ export function createView(handlers) {
     if (best.cheongdan > 0) chips.push(`청단 ${best.cheongdan}점`);
     if (best.chodan > 0) chips.push(`초단 ${best.chodan}점`);
     if (best.pi > 0) chips.push(`피 ${best.pi}점`);
+    if (best.teukpi > 0) chips.push(`특피 ${best.teukpi}점`);
 
     const nextGo = me.goCount + 1;
-    const goBonusText = nextGo >= 3 ? `고 (${nextGo}고 · ×${2 ** (nextGo - 2)})` : `고 (${nextGo}고)`;
+    const goBonusText =
+      nextGo >= 3 ? `고 (${nextGo}고 · ×${2 ** (nextGo - 2)})` : `고 (${nextGo}고)`;
+
+    let oppSummary;
+    if (playerCount === 3) {
+      const s1 = getBestBaseScore(state.players[1].captured, rules);
+      const s2 = getBestBaseScore(state.players[2].captured, rules);
+      oppSummary = `달토끼 ${s1}점(${state.players[1].hand.length}장) · 별여우 ${s2}점(${state.players[2].hand.length}장)`;
+    } else {
+      const opp = state.players[1];
+      const oppScore = getBestBaseScore(opp.captured, rules);
+      oppSummary = `상대 현재 점수: ${oppScore}점 · 남은 손패 ${opp.hand.length}장`;
+    }
+
+    const nagariBtnHtml = rules.nagariDeclare
+      ? `<button type="button" class="btn-secondary" data-gostop="nagari">나가리</button>`
+      : '';
 
     el.modalLayer.classList.remove('hidden');
     el.modalLayer.innerHTML =
@@ -990,10 +1524,11 @@ export function createView(handlers) {
       `<div class="gostop-score-big">${best.baseScore}점${me.goCount > 0 ? ` + ${me.goCount}고` : ''}</div>` +
       `<div class="gostop-chips">${chips.map((c) => `<span class="chip">${c}</span>`).join('')}</div>` +
       `</div>` +
-      `<p class="modal-sub">상대 현재 점수: ${oppScore}점 · 남은 손패 ${opp.hand.length}장</p>` +
+      `<p class="modal-sub">${escapeHtml(oppSummary)}</p>` +
       `<div class="modal-btn-row">` +
       `<button type="button" class="btn-danger" data-gostop="go">${goBonusText}</button>` +
       `<button type="button" class="btn-primary" data-gostop="stop">스톱</button>` +
+      nagariBtnHtml +
       `</div>` +
       `</div>`;
   }
@@ -1001,52 +1536,87 @@ export function createView(handlers) {
   function renderResultModal(appModel) {
     const state = appModel.gameState;
     const result = state.result;
+    const playerCount = state.players.length;
+    const is3p = playerCount === 3;
+    const rules = state.rules || DEFAULT_RULES(playerCount);
     const isNagari = result.reason === 'nagari';
     const myWin = result.winner === 0;
-    const isBankrupt = appModel.nyang[0] <= 0 || appModel.nyang[1] <= 0;
+    const winnerName = result.winner !== null && result.winner !== undefined
+      ? getPlayerName(result.winner)
+      : '';
+    const isBankrupt = appModel.nyang.slice(0, playerCount).some((v) => v <= 0);
 
     let outcomeClass = 'result-outcome--draw';
     let outcomeText = '나가리';
-    let subText = `양쪽 모두 패가 끝났습니다. 다음 판 배수 ×${result.nextStakeMultiplier}`;
+    let subText;
 
-    if (!isNagari) {
-      outcomeClass = myWin ? 'result-outcome--win' : 'result-outcome--lose';
-      outcomeText = myWin ? '승리!' : '패배';
-      if (result.reason === 'chongtong') {
-        subText = myWin ? '총통으로 즉시 승리했습니다!' : '상대가 총통으로 즉시 승리했습니다.';
-      } else if (result.reason === 'threePpuk') {
-        subText = myWin ? '3뻑으로 즉시 승리했습니다!' : '상대가 3뻑으로 즉시 승리했습니다.';
-      } else if (result.autoStop) {
-        subText = myWin ? '마지막 패로 자동 스톱 승리!' : '상대가 마지막 패로 자동 스톱했습니다.';
+    if (isNagari) {
+      if (result.declaredBy !== null && result.declaredBy !== undefined) {
+        subText = `${getPlayerName(result.declaredBy)}님이 나가리를 선언했습니다. 다음 판 배수 ×${result.nextStakeMultiplier}`;
       } else {
-        subText = myWin ? '스톱으로 판을 가져왔습니다.' : '상대가 스톱을 선언했습니다.';
+        subText = `모두 패가 끝났습니다. 다음 판 배수 ×${result.nextStakeMultiplier}`;
+      }
+    } else {
+      outcomeClass = myWin ? 'result-outcome--win' : 'result-outcome--lose';
+      outcomeText = myWin ? '승리!' : is3p ? `${winnerName} 승리` : '패배';
+      if (result.reason === 'chongtong') {
+        subText = myWin
+          ? '총통으로 즉시 승리했습니다!'
+          : `${winnerName}님이 총통으로 즉시 승리했습니다.`;
+      } else if (result.reason === 'threePpuk') {
+        subText = myWin
+          ? '3뻑으로 즉시 승리했습니다!'
+          : `${winnerName}님이 3뻑으로 즉시 승리했습니다.`;
+      } else if (result.autoStop) {
+        subText = myWin
+          ? '마지막 패로 자동 스톱 승리!'
+          : `${winnerName}님이 마지막 패로 자동 스톱했습니다.`;
+      } else {
+        subText = myWin
+          ? '스톱으로 판을 가져왔습니다.'
+          : `${winnerName}님이 스톱을 선언했습니다.`;
       }
     }
 
+    // Winner score breakdown (in 3p, result.breakdown is an ARRAY -> use result.winnerBreakdown!)
+    const wb =
+      result.winnerBreakdown || (!Array.isArray(result.breakdown) ? result.breakdown : null);
+
     let breakdownHtml = '';
-    if (!isNagari && result.reason === 'stop' && result.breakdown) {
-      const b = result.breakdown;
+    if (!isNagari && result.reason === 'stop' && wb && wb.counts) {
       const danParts = [];
-      if (b.hongdan > 0) danParts.push(`홍단 ${b.hongdan}`);
-      if (b.cheongdan > 0) danParts.push(`청단 ${b.cheongdan}`);
-      if (b.chodan > 0) danParts.push(`초단 ${b.chodan}`);
-      const danTotal = b.hongdan + b.cheongdan + b.chodan;
-      const gukjinNote =
-        b.gukjinAs === 'pi' ? ' (국진 쌍피 적용)' : b.gukjinAs === 'yeol' ? ' (국진 열끗 적용)' : '';
+      if (wb.hongdan > 0) danParts.push(`홍단 ${wb.hongdan}`);
+      if (wb.cheongdan > 0) danParts.push(`청단 ${wb.cheongdan}`);
+      if (wb.chodan > 0) danParts.push(`초단 ${wb.chodan}`);
+      const danTotal = wb.hongdan + wb.cheongdan + wb.chodan;
+
+      const specialNotes = [];
+      if (wb.gukjinAs === 'pi') specialNotes.push('국진 쌍피 적용');
+      else if (wb.gukjinAs === 'yeol') specialNotes.push('국진 열끗 적용');
+      if (Array.isArray(wb.ssangpiYeolIds) && wb.ssangpiYeolIds.length > 0) {
+        specialNotes.push('5·7월 열끗 쌍피 적용');
+      }
 
       const rows = [
-        ['광', `${b.counts.gwang}장`, `${b.gwang}점`],
-        ['열끗', `${b.counts.yeol}장`, `${b.yeol}점`],
-        ['고도리', b.godori > 0 ? '달성' : '-', `${b.godori}점`],
-        ['띠', `${b.counts.tti}장`, `${b.tti}점`],
+        ['광', `${wb.counts.gwang}장`, `${wb.gwang}점`],
+        ['열끗', `${wb.counts.yeol}장`, `${wb.yeol}점`],
+        ['고도리', wb.godori > 0 ? '달성' : '-', `${wb.godori}점`],
+        ['띠', `${wb.counts.tti}장`, `${wb.tti}점`],
         ['단', danParts.length > 0 ? danParts.join(' · ') : '-', `${danTotal}점`],
-        ['피', `${b.counts.pi}피`, `${b.pi}점`],
-        ['고 보너스', result.goCount > 0 ? `${result.goCount}고` : '-', `+${result.goCount}점`],
+        ['피', `${wb.counts.pi}피`, `${wb.pi}점`],
       ];
+      if (wb.teukpi > 0 || rules.teukpi) {
+        rows.push(['특피', wb.teukpi > 0 ? '달성' : '-', `${wb.teukpi || 0}점`]);
+      }
+      rows.push([
+        '고 보너스',
+        result.goCount > 0 ? `${result.goCount}고` : '-',
+        `+${result.goCount}점`,
+      ]);
 
-      const winnerName = myWin ? '내 점수 내역' : '달토끼 점수 내역';
+      const titleLabel = myWin ? '내 점수 내역' : `${winnerName} 점수 내역`;
       breakdownHtml =
-        `<table class="result-table"><thead><tr><th colspan="2" style="color:var(--gold);padding-bottom:6px">${winnerName}</th></tr></thead><tbody>` +
+        `<table class="result-table"><thead><tr><th colspan="2" style="color:var(--gold);padding-bottom:6px">${escapeHtml(titleLabel)}</th></tr></thead><tbody>` +
         rows
           .map(
             ([label, detail, pts]) =>
@@ -1054,7 +1624,9 @@ export function createView(handlers) {
           )
           .join('') +
         `</tbody></table>` +
-        (gukjinNote ? `<div class="result-balances">${gukjinNote}</div>` : '');
+        (specialNotes.length > 0
+          ? `<div class="result-balances">(${escapeHtml(specialNotes.join(' · '))})</div>`
+          : '');
     } else if (!isNagari && (result.reason === 'chongtong' || result.reason === 'threePpuk')) {
       const specialLabel = result.reason === 'chongtong' ? '총통 기본 점수' : '3뻑 기본 점수';
       breakdownHtml =
@@ -1063,31 +1635,148 @@ export function createView(handlers) {
         `</tbody></table>`;
     }
 
-    const multHtml =
-      !isNagari
-        ? `<div class="result-mult-row">` +
-          (result.multipliers.length > 0
-            ? result.multipliers
-                .map((m) => `<span class="chip chip--mult">${escapeHtml(formatMultiplierChip(m))}</span>`)
-                .join('')
-            : `<span class="chip">추가 배수 없음 (×1)</span>`) +
+    // Multipliers & Per-loser breakdown
+    let multHtml = '';
+    if (!isNagari && !is3p) {
+      const mults = Array.isArray(result.multipliers) ? result.multipliers : [];
+      multHtml =
+        `<div class="result-mult-row">` +
+        (mults.length > 0
+          ? mults
+              .map(
+                (m) =>
+                  `<span class="chip chip--mult">${escapeHtml(formatMultiplierChip(m))}</span>`,
+              )
+              .join('')
+          : `<span class="chip">추가 배수 없음 (×1)</span>`) +
+        `</div>`;
+    } else if (!isNagari && is3p && Array.isArray(result.perLoser) && result.perLoser.length > 0) {
+      const perLoserRows = result.perLoser
+        .map((entry) => {
+          const lname = getPlayerName(entry.player);
+          const multChips =
+            Array.isArray(entry.multipliers) && entry.multipliers.length > 0
+              ? entry.multipliers
+                  .map(
+                    (m) =>
+                      `<span class="chip chip--mult">${escapeHtml(formatMultiplierChip(m))}</span>`,
+                  )
+                  .join('')
+              : `<span class="chip">×1</span>`;
+          const paidNote =
+            result.gobakPayer !== null && result.gobakPayer !== undefined
+              ? entry.player === result.gobakPayer
+                ? `고박 대납 ${formatNyang(entry.paidAmount)}`
+                : '고박 면제 (0냥)'
+              : formatNyang(entry.money);
+
+          return (
+            `<div class="per-loser-row">` +
+            `<div class="per-loser-top">` +
+            `<span>${escapeHtml(lname)} (${entry.finalScore}점)</span>` +
+            `<span>${escapeHtml(paidNote)}</span>` +
+            `</div>` +
+            `<div class="per-loser-chips">${multChips}</div>` +
+            `</div>`
+          );
+        })
+        .join('');
+
+      const gobakBannerHtml =
+        result.gobakPayer !== null && result.gobakPayer !== undefined
+          ? `<div class="gobak-banner">고박 대납: ${escapeHtml(getPlayerName(result.gobakPayer))}님이 다른 패자 몫까지 합계 ${formatNyang(result.money)} 지불</div>`
+          : '';
+
+      multHtml =
+        `<div class="per-loser-box">` +
+        `<div class="result-sub-heading">패자별 배수 · 정산</div>` +
+        perLoserRows +
+        gobakBannerHtml +
+        `</div>`;
+    }
+
+    // Immediate side payments (shown even on nagari!)
+    const sidePayments =
+      Array.isArray(result.sidePayments) && result.sidePayments.length === playerCount
+        ? result.sidePayments
+        : null;
+    const hasSidePayments = Boolean(sidePayments && sidePayments.some((v) => v !== 0));
+    const sidePaymentsHtml = hasSidePayments
+      ? `<div class="side-payment-box">` +
+        `<div class="result-sub-heading">즉시 보상 (첫뻑 · 첫 손패 피)</div>` +
+        sidePayments
+          .map((amt, idx) => {
+            const cls = amt > 0 ? 'result-money-win' : amt < 0 ? 'result-money-lose' : '';
+            return (
+              `<div class="payment-row">` +
+              `<span>${escapeHtml(getPlayerName(idx))}</span>` +
+              `<span class="${cls}" style="font-weight:800">${formatSignedNyang(amt)}</span>` +
+              `</div>`
+            );
+          })
+          .join('') +
+        `</div>`
+      : '';
+
+    // Actual payments & balances per player
+    const expectedPayments =
+      Array.isArray(result.payments) && result.payments.length === playerCount
+        ? result.payments
+        : isNagari
+          ? Array(playerCount).fill(0)
+          : [myWin ? result.money : -result.money, myWin ? -result.money : result.money];
+
+    const actualPayments =
+      Array.isArray(appModel.lastPayments) && appModel.lastPayments.length === playerCount
+        ? appModel.lastPayments
+        : is3p
+          ? expectedPayments
+          : isNagari
+            ? expectedPayments
+            : [
+                myWin ? appModel.lastTransfer : -appModel.lastTransfer,
+                myWin ? -appModel.lastTransfer : appModel.lastTransfer,
+              ];
+
+    const anyCapped = actualPayments.some(
+      (actual, idx) => Math.abs(actual) < Math.abs(expectedPayments[idx]),
+    );
+
+    const paymentRowsHtml = actualPayments
+      .map((delta, idx) => {
+        const cls = delta > 0 ? 'result-money-win' : delta < 0 ? 'result-money-lose' : '';
+        return (
+          `<div class="payment-row">` +
+          `<span>${escapeHtml(getPlayerName(idx))}</span>` +
+          `<span class="payment-row-right">` +
+          `<span class="${cls}">${formatSignedNyang(delta)}</span>` +
+          `<span class="payment-bal">(${formatNyang(appModel.nyang[idx])})</span>` +
+          `</span>` +
           `</div>`
-        : '';
+        );
+      })
+      .join('');
 
-    const transfer = appModel.lastTransfer;
-    const moneyText = isNagari
-      ? '0냥'
-      : myWin
-        ? `+${formatNyang(transfer)}`
-        : `-${formatNyang(transfer)}`;
-    const moneyClass = isNagari ? '' : myWin ? 'result-money-win' : 'result-money-lose';
-    const cappedNote =
-      !isNagari && transfer < result.money
-        ? ` (보유 한도 적용)`
-        : '';
+    const finalScoreText = isNagari
+      ? '-'
+      : is3p
+        ? `합계 ${result.finalScore}점`
+        : `${result.finalScore}점 (×${result.totalMultiplier})`;
 
-    const bankruptHtml = isBankrupt
-      ? `<div class="bankrupt-notice">${appModel.nyang[0] <= 0 ? '보유 냥이 바닥났습니다.' : '상대가 파산했습니다!'}</div>`
+    let bankruptMsg = '';
+    if (isBankrupt) {
+      if (appModel.nyang[0] <= 0) {
+        bankruptMsg = '보유 냥이 바닥났습니다.';
+      } else {
+        const bankruptNames = [];
+        for (let i = 1; i < playerCount; i += 1) {
+          if (appModel.nyang[i] <= 0) bankruptNames.push(getPlayerName(i));
+        }
+        bankruptMsg = `${bankruptNames.join(', ')}님이 파산했습니다!`;
+      }
+    }
+    const bankruptHtml = bankruptMsg
+      ? `<div class="bankrupt-notice">${escapeHtml(bankruptMsg)}</div>`
       : '';
 
     const buttonHtml = isBankrupt
@@ -1098,15 +1787,16 @@ export function createView(handlers) {
     el.modalLayer.classList.remove('hidden');
     el.modalLayer.innerHTML =
       `<div class="modal-card">` +
-      `<div class="result-outcome ${outcomeClass}">${outcomeText}</div>` +
+      `<div class="result-outcome ${outcomeClass}">${escapeHtml(outcomeText)}</div>` +
       `<p class="modal-sub">${escapeHtml(subText)}</p>` +
       breakdownHtml +
       multHtml +
+      sidePaymentsHtml +
       `<div class="result-summary">` +
-      `<div class="result-summary-line"><span>최종 점수</span><span>${isNagari ? '-' : `${result.finalScore}점 (×${result.totalMultiplier})`}</span></div>` +
-      `<div class="result-summary-line"><span>오간 냥</span><span class="${moneyClass}">${moneyText}${cappedNote}</span></div>` +
+      `<div class="result-summary-line"><span>최종 점수</span><span>${escapeHtml(finalScoreText)}</span></div>` +
+      paymentRowsHtml +
+      (anyCapped ? `<div class="result-balances">(보유 한도 적용)</div>` : '') +
       `</div>` +
-      `<div class="result-balances">나 ${formatNyang(appModel.nyang[0])} · 달토끼 ${formatNyang(appModel.nyang[1])}</div>` +
       bankruptHtml +
       `<div class="modal-btn-row">${buttonHtml}</div>` +
       `</div>`;

@@ -4,6 +4,8 @@ import assert from 'node:assert/strict';
 import { createRng } from '../src/cards.js';
 import { applyAction, createGame } from '../src/engine.js';
 import { chooseAction, makeView } from '../src/ai.js';
+import { getPresetRules } from '../src/rules.js';
+import { cardSvg, getBonusInfo } from '../src/ui/art.js';
 import {
   CALLOUT_STYLES,
   DEAL_MAX_MS,
@@ -458,4 +460,142 @@ test('slow speed stretches turns beyond normal', () => {
   const slow = buildAnimationPlan(events, { speed: 'slow' });
   const normal = buildAnimationPlan(events, { speed: 'normal' });
   assert.ok(slow.totalDurationMs > normal.totalDurationMs * 1.5);
+});
+
+test('buildAnimationPlan handles new events (reward, teukpi, baekhwajeom, nagari) and 3p multi-opponent stealPi', () => {
+  for (const kind of ['reward', 'teukpi', 'baekhwajeom', 'nagari']) {
+    assert.ok(CALLOUT_STYLES[kind], `Missing CALLOUT_STYLES entry for ${kind}`);
+  }
+
+  const events = [
+    { type: 'playCard', player: 0, cardId: '12-gwang' },
+    { type: 'flipCard', player: 0, cardId: '9-yeol' },
+    { type: 'capture', player: 0, month: 12, cards: ['12-gwang', '12-yeol', '12-tti', '12-ssangpi'], bonusCards: [] },
+    { type: 'capture', player: 0, month: 9, cards: ['9-yeol', '9-pi-1'], bonusCards: [] },
+    { type: 'baekhwajeom', player: 0, cards: ['12-gwang', '12-yeol', '12-tti', '12-ssangpi'] },
+    { type: 'stealPi', reason: 'baekhwajeom', from: 1, to: 0, cards: ['1-pi-1'] },
+    { type: 'stealPi', reason: 'baekhwajeom', from: 2, to: 0, cards: ['2-pi-1'] },
+    { type: 'teukpi', player: 0 },
+    { type: 'stealPi', reason: 'teukpi', from: 1, to: 0, cards: ['3-pi-1'] },
+    { type: 'stealPi', reason: 'teukpi', from: 2, to: 0, cards: ['4-pi-1'] },
+    { type: 'reward', kind: 'firstPpuk', player: 0, points: 10 },
+  ];
+
+  const plan = buildAnimationPlan(events, { speed: 'normal', pointValue: 100, playerCount: 3 });
+  assert.equal(plan.isSpecial, true);
+  assert.ok(plan.totalDurationMs <= SPECIAL_TURN_MAX_MS);
+  assert.equal(
+    plan.totalDurationMs,
+    plan.steps.reduce((sum, s) => sum + s.durationMs, 0),
+  );
+
+  const stealSteps = plan.steps.filter((s) => s.type === 'stealPi');
+  assert.equal(stealSteps.length, 4);
+  assert.deepEqual(
+    stealSteps.map((s) => s.from),
+    [1, 2, 1, 2],
+  );
+
+  const callouts = plan.steps.filter((s) => s.type === 'callout');
+  assert.deepEqual(
+    callouts.map((c) => c.kind),
+    ['baekhwajeom', 'teukpi', 'reward'],
+  );
+  const rewardStep = callouts.find((c) => c.kind === 'reward');
+  assert.ok(rewardStep.text.includes('2,000냥'), `Expected reward text with 2,000냥, got: ${rewardStep.text}`);
+
+  // Nagari event callout
+  const nagariPlan = buildAnimationPlan([{ type: 'nagari', player: 2 }], { speed: 'normal' });
+  assert.equal(nagariPlan.isSpecial, true);
+  assert.ok(nagariPlan.steps.some((s) => s.type === 'callout' && s.kind === 'nagari'));
+
+  // 3p perLoser pibak/gwangbak callouts on gameEnded
+  const end3pPlan = buildAnimationPlan([
+    { type: 'stop', player: 0, auto: false },
+    {
+      type: 'gameEnded',
+      result: {
+        winner: 0,
+        loser: null,
+        reason: 'stop',
+        multipliers: [],
+        perLoser: [
+          { player: 1, multipliers: [{ type: 'pibak', factor: 2 }] },
+          { player: 2, multipliers: [{ type: 'gwangbak', factor: 2 }] },
+        ],
+      },
+    },
+  ]);
+  assert.deepEqual(
+    end3pPlan.steps.filter((s) => s.type === 'callout').map((s) => s.kind),
+    ['stop', 'pibak', 'gwangbak'],
+  );
+});
+
+test('buildDealPlan supports 3-player mode within caps and bonus-4/bonus-5 render cleanly in art.js', () => {
+  const deal3Normal = buildDealPlan({ playerCount: 3, speed: 'normal' });
+  const deal3Fast = buildDealPlan({ playerCount: 3, speed: 'fast' });
+
+  assert.ok(deal3Normal.steps.some((s) => s.target === 'oppHand1'));
+  assert.ok(deal3Normal.steps.some((s) => s.target === 'oppHand2'));
+  assert.ok(deal3Normal.totalDurationMs > 0 && deal3Normal.totalDurationMs <= DEAL_MAX_MS);
+  assert.ok(deal3Fast.totalDurationMs > 0 && deal3Fast.totalDurationMs <= Math.round(DEAL_MAX_MS * FAST_SPEED_SCALE));
+
+  for (const id of ['bonus-4', 'bonus-5']) {
+    const svg = cardSvg(id);
+    assert.ok(svg.includes('<svg') && svg.includes('쌍피'));
+    const info = getBonusInfo(id);
+    assert.ok(info && info.value === 2 && info.name);
+  }
+});
+
+test('3-player games across regional presets respect animation caps at normal and fast speeds', () => {
+  const presetIds = ['standard', 'daegu', 'jeolla', 'gwangju', 'jeonju', 'gangwon'];
+  let turnsChecked = 0;
+
+  for (let i = 0; i < presetIds.length; i += 1) {
+    const presetId = presetIds[i];
+    const rules = getPresetRules(presetId, 3);
+    for (let s = 1; s <= 5; s += 1) {
+      const seed = i * 100 + s;
+      let state = createGame({ seed, players: 3, firstPlayer: seed % 3, pointValue: 100, rules });
+      const rng = createRng(seed * 733 + 11);
+
+      if (state.openingEvents.length > 0) {
+        const openPlan = buildAnimationPlan(state.openingEvents, {
+          speed: 'normal',
+          pointValue: 100,
+          playerCount: 3,
+        });
+        assert.ok(openPlan.totalDurationMs <= getTurnCapMs(openPlan.isSpecial, 'normal'));
+      }
+
+      while (state.phase !== 'ended') {
+        const p = state.currentPlayer;
+        const action = chooseAction(makeView(state, p), 2, rng);
+        const res = applyAction(state, action);
+        state = res.state;
+        turnsChecked += 1;
+
+        for (const speed of ['normal', 'fast']) {
+          const plan = buildAnimationPlan(res.events, {
+            speed,
+            pointValue: 100,
+            playerCount: 3,
+          });
+          const cap = getTurnCapMs(plan.isSpecial, speed);
+          assert.ok(
+            plan.totalDurationMs <= cap,
+            `3p ${presetId} seed ${seed} (${speed}) exceeded cap ${cap}ms with ${plan.totalDurationMs}ms`,
+          );
+          assert.equal(
+            plan.totalDurationMs,
+            plan.steps.reduce((sum, step) => sum + step.durationMs, 0),
+          );
+        }
+      }
+    }
+  }
+
+  assert.ok(turnsChecked > 200, `Expected >200 3p turns checked, got ${turnsChecked}`);
 });

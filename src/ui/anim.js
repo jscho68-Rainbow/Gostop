@@ -19,6 +19,10 @@ export const CALLOUT_STYLES = Object.freeze({
   pibak: { label: '피박!', colorClass: 'callout-banner--pibak' },
   gwangbak: { label: '광박!', colorClass: 'callout-banner--gwangbak' },
   chongtong: { label: '총통!', colorClass: 'callout-banner--stop' },
+  reward: { label: '보상!', colorClass: 'callout-banner--reward' },
+  teukpi: { label: '특피!', colorClass: 'callout-banner--teukpi' },
+  baekhwajeom: { label: '백화점!', colorClass: 'callout-banner--baekhwajeom' },
+  nagari: { label: '나가리!', colorClass: 'callout-banner--nagari' },
 });
 
 const SPECIAL_EVENT_TYPES = new Set([
@@ -31,10 +35,37 @@ const SPECIAL_EVENT_TYPES = new Set([
   'stealPi',
   'playBonus',
   'flipBonus',
+  'reward',
+  'teukpi',
+  'baekhwajeom',
+  'nagari',
   'go',
   'stop',
   'gameEnded',
 ]);
+
+function getPlayerLabel(playerIdx) {
+  if (playerIdx === 0) return '나';
+  if (playerIdx === 1) return '달토끼';
+  if (playerIdx === 2) return '별여우';
+  return `상대 ${playerIdx}`;
+}
+
+function formatRewardText(ev, { pointValue = null, playerCount = 2 } = {}) {
+  const kindMap = {
+    firstPpuk: '첫뻑',
+    doublePpuk: '연뻑',
+    triplePpuk: '삼연뻑',
+    openingPi: '첫 손패 피',
+  };
+  const kindLabel = kindMap[ev.kind] || '보상';
+  const who = getPlayerLabel(ev.player);
+  if (typeof pointValue === 'number' && pointValue > 0) {
+    const totalNyang = ev.points * pointValue * Math.max(1, playerCount - 1);
+    return `${who} ${kindLabel} +${totalNyang.toLocaleString('ko-KR')}냥`;
+  }
+  return `${who} ${kindLabel} +${ev.points}점`;
+}
 
 export function normalizeSpeed(speed) {
   return Object.hasOwn(SPEED_SCALES, speed) ? speed : 'normal';
@@ -128,7 +159,10 @@ function collectCaptureCards(ev) {
  * Guarantees total duration within caps for both `normal` and `fast` (x0.45) speeds.
  * When `reducedMotion` is true, omits all card movement/flip/hold steps and screen shake.
  */
-export function buildAnimationPlan(events, { reducedMotion = false, speed = 'normal' } = {}) {
+export function buildAnimationPlan(
+  events,
+  { reducedMotion = false, speed = 'normal', pointValue = null, playerCount = 2 } = {},
+) {
   const normalizedSpeed = normalizeSpeed(speed);
   const list = Array.isArray(events) ? events : [];
   if (list.length === 0) {
@@ -153,6 +187,10 @@ export function buildAnimationPlan(events, { reducedMotion = false, speed = 'nor
   let tdadakEvent = null;
   let ppukEvent = null;
   let ssaksseuriEvent = null;
+  let teukpiEvent = null;
+  let baekhwajeomEvent = null;
+  let nagariEvent = null;
+  const rewardEvents = [];
   const stealPiEvents = [];
   const endEvents = [];
 
@@ -195,6 +233,18 @@ export function buildAnimationPlan(events, { reducedMotion = false, speed = 'nor
         break;
       case 'ssaksseuri':
         ssaksseuriEvent = ev;
+        break;
+      case 'teukpi':
+        teukpiEvent = ev;
+        break;
+      case 'baekhwajeom':
+        baekhwajeomEvent = ev;
+        break;
+      case 'nagari':
+        nagariEvent = ev;
+        break;
+      case 'reward':
+        rewardEvents.push(ev);
         break;
       case 'stealPi':
         stealPiEvents.push(ev);
@@ -593,6 +643,57 @@ export function buildAnimationPlan(events, { reducedMotion = false, speed = 'nor
     });
   }
 
+  if (baekhwajeomEvent) {
+    steps.push({
+      type: 'callout',
+      kind: 'baekhwajeom',
+      player: baekhwajeomEvent.player,
+      cards: Array.isArray(baekhwajeomEvent.cards) ? baekhwajeomEvent.cards.slice() : [],
+      text: '백화점!',
+      sound: 'baekhwajeom',
+      screenShake: false,
+      durationMs: reducedMotion ? 260 : 520,
+    });
+  }
+
+  if (teukpiEvent) {
+    steps.push({
+      type: 'callout',
+      kind: 'teukpi',
+      player: teukpiEvent.player,
+      text: '특피! +3점',
+      sound: 'teukpi',
+      screenShake: false,
+      durationMs: reducedMotion ? 240 : 440,
+    });
+  }
+
+  for (const ev of rewardEvents) {
+    steps.push({
+      type: 'callout',
+      kind: 'reward',
+      rewardKind: ev.kind,
+      player: ev.player,
+      points: ev.points,
+      text: formatRewardText(ev, { pointValue, playerCount }),
+      sound: 'reward',
+      screenShake: false,
+      durationMs: reducedMotion ? 260 : 520,
+    });
+  }
+
+  if (nagariEvent) {
+    steps.push({
+      type: 'callout',
+      kind: 'nagari',
+      player: nagariEvent.player,
+      text: '나가리!',
+      sound: 'nagari',
+      screenShake: false,
+      durationMs: reducedMotion ? 240 : 440,
+    });
+  }
+
   for (const ev of endEvents) {
     if (ev.type === 'go') {
       steps.push({
@@ -627,9 +728,20 @@ export function buildAnimationPlan(events, { reducedMotion = false, speed = 'nor
           durationMs: reducedMotion ? 240 : 420,
         });
       }
-      if (res && Array.isArray(res.multipliers)) {
-        const hasPibak = res.multipliers.some((m) => m.type === 'pibak');
-        const hasGwangbak = res.multipliers.some((m) => m.type === 'gwangbak');
+      if (res) {
+        const hasPibak =
+          (Array.isArray(res.multipliers) && res.multipliers.some((m) => m.type === 'pibak')) ||
+          (Array.isArray(res.perLoser) &&
+            res.perLoser.some(
+              (l) => Array.isArray(l.multipliers) && l.multipliers.some((m) => m.type === 'pibak'),
+            ));
+        const hasGwangbak =
+          (Array.isArray(res.multipliers) && res.multipliers.some((m) => m.type === 'gwangbak')) ||
+          (Array.isArray(res.perLoser) &&
+            res.perLoser.some(
+              (l) =>
+                Array.isArray(l.multipliers) && l.multipliers.some((m) => m.type === 'gwangbak'),
+            ));
         if (hasPibak) {
           steps.push({
             type: 'callout',
@@ -694,7 +806,7 @@ export function buildAnimationPlan(events, { reducedMotion = false, speed = 'nor
  * Pure function: builds the short dealing animation plan (<= 1000ms).
  * Omitted when reducedMotion is true. Supports `speed: 'slow' | 'normal' | 'fast'`.
  */
-export function buildDealPlan({ reducedMotion = false, speed = 'normal' } = {}) {
+export function buildDealPlan({ reducedMotion = false, speed = 'normal', playerCount = 2 } = {}) {
   const normalizedSpeed = normalizeSpeed(speed);
   if (reducedMotion) {
     return {
@@ -705,14 +817,26 @@ export function buildDealPlan({ reducedMotion = false, speed = 'normal' } = {}) 
     };
   }
 
-  const steps = [
-    { type: 'dealBurst', target: 'myHand', count: 5, sound: 'deal', durationMs: 110 },
-    { type: 'dealBurst', target: 'oppHand', count: 5, sound: 'deal', durationMs: 110 },
-    { type: 'dealBurst', target: 'table', count: 4, sound: 'deal', durationMs: 110 },
-    { type: 'dealBurst', target: 'myHand', count: 5, sound: 'deal', durationMs: 110 },
-    { type: 'dealBurst', target: 'oppHand', count: 5, sound: 'deal', durationMs: 110 },
-    { type: 'dealBurst', target: 'table', count: 4, sound: 'deal', durationMs: 110 },
-  ];
+  const steps =
+    playerCount === 3
+      ? [
+          { type: 'dealBurst', target: 'myHand', count: 4, sound: 'deal', durationMs: 90 },
+          { type: 'dealBurst', target: 'oppHand1', count: 4, sound: 'deal', durationMs: 90 },
+          { type: 'dealBurst', target: 'oppHand2', count: 4, sound: 'deal', durationMs: 90 },
+          { type: 'dealBurst', target: 'table', count: 3, sound: 'deal', durationMs: 90 },
+          { type: 'dealBurst', target: 'myHand', count: 3, sound: 'deal', durationMs: 90 },
+          { type: 'dealBurst', target: 'oppHand1', count: 3, sound: 'deal', durationMs: 90 },
+          { type: 'dealBurst', target: 'oppHand2', count: 3, sound: 'deal', durationMs: 90 },
+          { type: 'dealBurst', target: 'table', count: 3, sound: 'deal', durationMs: 90 },
+        ]
+      : [
+          { type: 'dealBurst', target: 'myHand', count: 5, sound: 'deal', durationMs: 110 },
+          { type: 'dealBurst', target: 'oppHand', count: 5, sound: 'deal', durationMs: 110 },
+          { type: 'dealBurst', target: 'table', count: 4, sound: 'deal', durationMs: 110 },
+          { type: 'dealBurst', target: 'myHand', count: 5, sound: 'deal', durationMs: 110 },
+          { type: 'dealBurst', target: 'oppHand', count: 5, sound: 'deal', durationMs: 110 },
+          { type: 'dealBurst', target: 'table', count: 4, sound: 'deal', durationMs: 110 },
+        ];
 
   if (normalizedSpeed !== 'normal') {
     for (const step of steps) {
@@ -854,13 +978,26 @@ export function createAnimator({ appEl, fxLayerEl, calloutLayerEl, sound }) {
         ? { w: deckRect.w, h: deckRect.h }
         : { w: 40, h: 62 };
 
+    const myHandCenter = relRect(appEl.querySelector('#my-hand'), rootRect);
+    const oppHand1 =
+      relRect(appEl.querySelector('[data-player-hand="1"]'), rootRect) ||
+      relRect(appEl.querySelector('#opp-info .opp-hand-pill'), rootRect) ||
+      relRect(appEl.querySelector('#opp-info'), rootRect);
+    const oppHand2 =
+      relRect(appEl.querySelector('[data-player-hand="2"]'), rootRect) ||
+      relRect(appEl.querySelector('#opp2-info .opp-hand-pill'), rootRect) ||
+      relRect(appEl.querySelector('#opp2-info'), rootRect);
+
     const pos = {
       root: { w: rootRect.width, h: rootRect.height },
       myHandCards: new Map(),
-      myHandCenter: relRect(appEl.querySelector('#my-hand'), rootRect),
-      oppHand:
-        relRect(appEl.querySelector('.opp-hand-pill'), rootRect) ||
-        relRect(appEl.querySelector('#opp-info'), rootRect),
+      myHandCenter,
+      oppHand: oppHand1,
+      playerHands: {
+        0: myHandCenter,
+        1: oppHand1,
+        2: oppHand2,
+      },
       deck: deckRect,
       tableCenter: relRect(appEl.querySelector('.table-mat'), rootRect),
       tableCardSize,
@@ -872,6 +1009,7 @@ export function createAnimator({ appEl, fxLayerEl, calloutLayerEl, sound }) {
       captured: {
         0: {},
         1: {},
+        2: {},
       },
       capturedCards: new Map(),
     };
@@ -902,16 +1040,25 @@ export function createAnimator({ appEl, fxLayerEl, calloutLayerEl, sound }) {
       }
     }
 
-    for (const group of ['gwang', 'yeol', 'tti', 'pi']) {
-      pos.captured[0][group] =
-        relRect(appEl.querySelector(`#my-captured [data-cap-group="${group}"]`), rootRect) ||
-        relRect(appEl.querySelector('#my-captured'), rootRect);
-      pos.captured[1][group] =
-        relRect(appEl.querySelector(`#opp-captured [data-cap-group="${group}"]`), rootRect) ||
-        relRect(appEl.querySelector('#opp-captured'), rootRect);
+    for (const playerIdx of [0, 1, 2]) {
+      const zoneEl =
+        appEl.querySelector(`[data-captured-player="${playerIdx}"]`) ||
+        (playerIdx === 0
+          ? appEl.querySelector('#my-captured')
+          : playerIdx === 1
+            ? appEl.querySelector('#opp-captured')
+            : appEl.querySelector('#opp2-captured'));
+      if (!zoneEl) continue;
+      const zoneRect = relRect(zoneEl, rootRect);
+      for (const group of ['gwang', 'yeol', 'tti', 'pi']) {
+        pos.captured[playerIdx][group] =
+          relRect(zoneEl.querySelector(`[data-cap-group="${group}"]`), rootRect) || zoneRect;
+      }
     }
 
-    for (const capEl of appEl.querySelectorAll('#my-captured .cap-card[data-card-id], #opp-captured .cap-card[data-card-id]')) {
+    for (const capEl of appEl.querySelectorAll(
+      '[data-captured-player] .cap-card[data-card-id], #my-captured .cap-card[data-card-id], #opp-captured .cap-card[data-card-id]',
+    )) {
       const cid = capEl.dataset.cardId;
       const cr = relRect(capEl, rootRect);
       if (cid && cr) pos.capturedCards.set(cid, cr);
@@ -1505,9 +1652,22 @@ export function createAnimator({ appEl, fxLayerEl, calloutLayerEl, sound }) {
 
   function hideCapturedCardInDom(playerIdx, cardId) {
     if (!appEl || !cardId) return;
-    const rootSel = playerIdx === 0 ? '#my-captured' : '#opp-captured';
-    const el = appEl.querySelector(`${rootSel} .cap-card[data-card-id="${cardId}"]`);
+    const zoneEl =
+      appEl.querySelector(`[data-captured-player="${playerIdx}"]`) ||
+      (playerIdx === 0
+        ? appEl.querySelector('#my-captured')
+        : playerIdx === 1
+          ? appEl.querySelector('#opp-captured')
+          : appEl.querySelector('#opp2-captured'));
+    const el = zoneEl?.querySelector(`.cap-card[data-card-id="${cardId}"]`);
     if (el) el.classList.add('is-anim-hidden');
+  }
+
+  function getHandOrigin(positions, playerIdx, cardId, fallback) {
+    if (playerIdx === 0) {
+      return (cardId ? positions?.myHandCards?.get(cardId) : null) || positions?.myHandCenter || fallback;
+    }
+    return positions?.playerHands?.[playerIdx] || positions?.oppHand || fallback;
   }
 
   function registerLandedCard(runtimeState, cardId, month, handle, rect) {
@@ -1555,10 +1715,7 @@ export function createAnimator({ appEl, fxLayerEl, calloutLayerEl, sound }) {
 
         if (cards.length > 0 && fxLayerEl) {
           const rootW = positions?.root?.w || 360;
-          const baseOrigin =
-            step.player === 0
-              ? positions?.myHandCenter || fallback
-              : positions?.oppHand || fallback;
+          const baseOrigin = getHandOrigin(positions, step.player, null, fallback);
           const targetY =
             step.player === 0
               ? Math.max(90, baseOrigin.y - 74)
@@ -1568,10 +1725,7 @@ export function createAnimator({ appEl, fxLayerEl, calloutLayerEl, sound }) {
           const spacing = showW + 8;
 
           cards.forEach((cardId, idx) => {
-            const from =
-              step.player === 0
-                ? positions?.myHandCards?.get(cardId) || baseOrigin
-                : baseOrigin;
+            const from = getHandOrigin(positions, step.player, cardId, baseOrigin);
             if (step.player === 0) hideHandCardInDom(cardId);
 
             const targetCx = rootW / 2 + (idx - (cards.length - 1) / 2) * spacing;
@@ -1651,10 +1805,7 @@ export function createAnimator({ appEl, fxLayerEl, calloutLayerEl, sound }) {
       }
 
       case 'playCard': {
-        const from =
-          step.player === 0
-            ? positions?.myHandCards?.get(step.cardId) || positions?.myHandCenter || fallback
-            : positions?.oppHand || fallback;
+        const from = getHandOrigin(positions, step.player, step.cardId, fallback);
         const to = getTableLandingRect(positions, step.month, runtimeState);
         if (step.player === 0) hideHandCardInDom(step.cardId);
 
@@ -1684,10 +1835,7 @@ export function createAnimator({ appEl, fxLayerEl, calloutLayerEl, sound }) {
       }
 
       case 'playBonus': {
-        const from =
-          step.player === 0
-            ? positions?.myHandCards?.get(step.cardId) || positions?.myHandCenter || fallback
-            : positions?.oppHand || fallback;
+        const from = getHandOrigin(positions, step.player, step.cardId, fallback);
         const capTo = positions?.captured?.[step.player]?.pi || fallback;
         if (step.player === 0) hideHandCardInDom(step.cardId);
 
@@ -1705,8 +1853,7 @@ export function createAnimator({ appEl, fxLayerEl, calloutLayerEl, sound }) {
 
         if (step.drawnCard) {
           const deckFrom = positions?.deck || fallback;
-          const handTo =
-            step.player === 0 ? positions?.myHandCenter || fallback : positions?.oppHand || fallback;
+          const handTo = getHandOrigin(positions, step.player, null, fallback);
           spawnArcCard({
             svgHtml: step.player === 0 ? cardSvg(step.drawnCard) : cardBackSvg(),
             from: deckFrom,
@@ -1728,10 +1875,7 @@ export function createAnimator({ appEl, fxLayerEl, calloutLayerEl, sound }) {
         let lastTarget = null;
 
         cards.forEach((cardId, idx) => {
-          const from =
-            step.player === 0
-              ? positions?.myHandCards?.get(cardId) || positions?.myHandCenter || fallback
-              : positions?.oppHand || fallback;
+          const from = getHandOrigin(positions, step.player, cardId, fallback);
           if (step.player === 0) hideHandCardInDom(cardId);
 
           const to = getTableLandingRect(positions, step.month, runtimeState);
@@ -2030,9 +2174,16 @@ export function createAnimator({ appEl, fxLayerEl, calloutLayerEl, sound }) {
         const from = positions?.deck || positions?.tableCenter || fallback;
         let to = positions?.tableCenter || fallback;
         if (step.target === 'myHand') to = positions?.myHandCenter || fallback;
-        else if (step.target === 'oppHand') to = positions?.oppHand || fallback;
+        else if (step.target === 'oppHand' || step.target === 'oppHand1') {
+          to = positions?.playerHands?.[1] || positions?.oppHand || fallback;
+        } else if (step.target === 'oppHand2') {
+          to = positions?.playerHands?.[2] || positions?.oppHand || fallback;
+        }
 
-        const spread = step.target === 'oppHand' ? 4 : 24;
+        const spread =
+          step.target === 'oppHand' || step.target === 'oppHand1' || step.target === 'oppHand2'
+            ? 4
+            : 24;
         const count = Math.min(3, step.count || 2);
         for (let i = 0; i < count; i += 1) {
           const offset = (i - (count - 1) / 2) * spread;
@@ -2156,8 +2307,8 @@ export function createAnimator({ appEl, fxLayerEl, calloutLayerEl, sound }) {
       });
     },
 
-    runDeal({ positions, speed = 'normal' } = {}) {
-      const plan = buildDealPlan({ reducedMotion: isReducedMotion(), speed });
+    runDeal({ positions, speed = 'normal', playerCount = 2 } = {}) {
+      const plan = buildDealPlan({ reducedMotion: isReducedMotion(), speed, playerCount });
       if (plan.steps.length === 0) {
         return Promise.resolve({ cancelled: false });
       }

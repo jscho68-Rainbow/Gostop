@@ -16,11 +16,20 @@
 </head>
 <body>
   <div id="app" class="app-shell">
-    <!-- 상대 정보 -->
-    <header id="opp-info" class="info-bar info-bar--opp" aria-label="상대 정보"></header>
+    <!-- 3인 상단 조작 바 (2인에서는 숨김) -->
+    <div id="top-toolbar" class="top-toolbar hidden" aria-label="게임 메뉴 및 설정"></div>
 
-    <!-- 상대 먹은 패 -->
-    <section id="opp-captured" class="captured-zone captured-zone--opp" data-open-captured="1" role="button" tabindex="0" aria-label="상대 먹은 패 크게 보기"></section>
+    <!-- 상대 1 정보 (달토끼) -->
+    <header id="opp-info" class="info-bar info-bar--opp" data-player-info="1" aria-label="상대 정보"></header>
+
+    <!-- 상대 1 먹은 패 -->
+    <section id="opp-captured" class="captured-zone captured-zone--opp" data-captured-player="1" data-open-captured="1" role="button" tabindex="0" aria-label="달토끼 먹은 패 크게 보기"></section>
+
+    <!-- 상대 2 영역 (3인 전용: 별여우) -->
+    <div id="opp2-block" class="opp-block opp-block--2 hidden">
+      <header id="opp2-info" class="info-bar info-bar--opp info-bar--compact" data-player-info="2" aria-label="별여우 정보"></header>
+      <section id="opp2-captured" class="captured-zone captured-zone--opp captured-zone--mini" data-captured-player="2" data-open-captured="2" role="button" tabindex="0" aria-label="별여우 먹은 패 크게 보기"></section>
+    </div>
 
     <!-- 바닥 (방석 + 가운데 더미) -->
     <main id="table-zone" class="table-zone" aria-label="바닥 패">
@@ -36,7 +45,7 @@
     </main>
 
     <!-- 내 먹은 패 -->
-    <section id="my-captured" class="captured-zone captured-zone--me" data-open-captured="0" role="button" tabindex="0" aria-label="내 먹은 패 크게 보기"></section>
+    <section id="my-captured" class="captured-zone captured-zone--me" data-captured-player="0" data-open-captured="0" role="button" tabindex="0" aria-label="내 먹은 패 크게 보기"></section>
 
     <!-- 내 정보 + 조작 버튼 -->
     <section id="my-info" class="info-bar info-bar--me" aria-label="내 정보 및 조작"></section>

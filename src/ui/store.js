@@ -1,14 +1,20 @@
-import { ALL_CARD_IDS, collectAllCardIdsInState, getCard } from '../cards.js';
+import { collectAllCardIdsInState, getCard, getDeckIds } from '../cards.js';
+import { DEFAULT_RULES, getPresetById, getPresetRules, normalizeRules } from '../rules.js';
 
 export const STORAGE_KEY = 'dalbit-matgo';
 export const STORE_VERSION = 1;
 export const STARTING_NYANG = 100000;
+export const VALID_POINT_VALUES = Object.freeze([50, 100, 500, 1000]);
+export const MAX_CUSTOM_RULES = 5;
 
 const VALID_LEVELS = new Set([1, 2, 3]);
+const VALID_PLAYER_COUNTS = new Set([2, 3]);
+const VALID_POINT_SET = new Set(VALID_POINT_VALUES);
 const VALID_SPEEDS = new Set(['slow', 'normal', 'fast']);
 const VALID_PHASES = new Set(['play', 'chooseMatch', 'goStop', 'ended']);
 const VALID_PENDING_KINDS = new Set(['play', 'bomb', 'flip']);
 const MAX_SETTLED_IDS = 30;
+const MAX_CUSTOM_NAME_LEN = 20;
 
 function deepClone(value) {
   return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
@@ -30,20 +36,43 @@ function isNonNegFinite(value) {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0;
 }
 
+function createEmptyByLevel() {
+  return {
+    1: { wins: 0, losses: 0, draws: 0 },
+    2: { wins: 0, losses: 0, draws: 0 },
+    3: { wins: 0, losses: 0, draws: 0 },
+  };
+}
+
+function createDefaultRuleConfig(playerCount) {
+  return {
+    presetId: 'standard',
+    ruleName: '표준',
+    rules: DEFAULT_RULES(playerCount),
+  };
+}
+
 export function createDefaultData() {
   return {
     version: STORE_VERSION,
-    nyang: [STARTING_NYANG, STARTING_NYANG],
+    nyang: [STARTING_NYANG, STARTING_NYANG, STARTING_NYANG],
     selectedLevel: 2,
+    playerCount: 2,
+    pointValue: 100,
     nextFirstPlayer: 0,
     nextStakeMultiplier: 1,
     soundEnabled: true,
     animSpeed: 'normal',
+    ruleSettings: {
+      2: createDefaultRuleConfig(2),
+      3: createDefaultRuleConfig(3),
+    },
+    customRules: [],
     stats: {
-      byLevel: {
-        1: { wins: 0, losses: 0, draws: 0 },
-        2: { wins: 0, losses: 0, draws: 0 },
-        3: { wins: 0, losses: 0, draws: 0 },
+      byLevel: createEmptyByLevel(),
+      byPlayerCount: {
+        2: createEmptyByLevel(),
+        3: createEmptyByLevel(),
       },
       currentStreak: 0,
       bestStreak: 0,
@@ -65,14 +94,21 @@ function validatePlayerState(player) {
   ) {
     return false;
   }
-  return (
-    isNonNegInt(player.goCount) &&
-    isNonNegInt(player.lastGoScore) &&
-    isNonNegInt(player.ppukCount) &&
-    isNonNegInt(player.shakeCount) &&
-    isNonNegInt(player.bombCount) &&
-    isNonNegInt(player.freeFlipTurns)
-  );
+  if (
+    !isNonNegInt(player.goCount) ||
+    !isNonNegInt(player.lastGoScore) ||
+    !isNonNegInt(player.ppukCount) ||
+    !isNonNegInt(player.shakeCount) ||
+    !isNonNegInt(player.bombCount) ||
+    !isNonNegInt(player.freeFlipTurns)
+  ) {
+    return false;
+  }
+  if (player.turnsTaken !== undefined && !isNonNegInt(player.turnsTaken)) return false;
+  if (player.firstPpukStreak !== undefined && !isNonNegInt(player.firstPpukStreak)) return false;
+  if (player.hasThreePairs !== undefined && typeof player.hasThreePairs !== 'boolean') return false;
+  if (player.teukpiClaimed !== undefined && typeof player.teukpiClaimed !== 'boolean') return false;
+  return true;
 }
 
 function validatePendingTurn(pt, phase) {
@@ -86,7 +122,10 @@ function validatePendingTurn(pt, phase) {
   if (!Array.isArray(pt.bombCards) || !pt.bombCards.every((id) => typeof id === 'string')) {
     return false;
   }
-  if (pt.bombMonth !== null && (!Number.isInteger(pt.bombMonth) || pt.bombMonth < 1 || pt.bombMonth > 12)) {
+  if (
+    pt.bombMonth !== null &&
+    (!Number.isInteger(pt.bombMonth) || pt.bombMonth < 1 || pt.bombMonth > 12)
+  ) {
     return false;
   }
   if (
@@ -117,14 +156,57 @@ function validatePendingTurn(pt, phase) {
 export function validateGameState(state) {
   if (!isPlainObject(state)) return false;
   if (typeof state.seed !== 'number' && typeof state.seed !== 'string') return false;
-  if (state.firstPlayer !== 0 && state.firstPlayer !== 1) return false;
-  if (state.currentPlayer !== 0 && state.currentPlayer !== 1) return false;
+
+  if (!Array.isArray(state.players) || (state.players.length !== 2 && state.players.length !== 3)) {
+    return false;
+  }
+  const playerCount = state.players.length;
+
+  if (!Number.isInteger(state.firstPlayer) || state.firstPlayer < 0 || state.firstPlayer >= playerCount) {
+    return false;
+  }
+  if (
+    !Number.isInteger(state.currentPlayer) ||
+    state.currentPlayer < 0 ||
+    state.currentPlayer >= playerCount
+  ) {
+    return false;
+  }
   if (!isPosInt(state.stakeMultiplier)) return false;
-  if (typeof state.pointValue !== 'number' || !Number.isFinite(state.pointValue) || state.pointValue <= 0) {
+  if (
+    typeof state.pointValue !== 'number' ||
+    !Number.isFinite(state.pointValue) ||
+    state.pointValue <= 0
+  ) {
     return false;
   }
   if (!VALID_PHASES.has(state.phase)) return false;
   if (!isPosInt(state.turnNumber)) return false;
+
+  if (state.rules !== undefined && state.rules !== null && !isPlainObject(state.rules)) {
+    return false;
+  }
+  const effectiveRules = state.rules
+    ? normalizeRules(state.rules, playerCount)
+    : DEFAULT_RULES(playerCount);
+
+  if (state.sidePayments !== undefined) {
+    if (
+      !Array.isArray(state.sidePayments) ||
+      state.sidePayments.length !== playerCount ||
+      !state.sidePayments.every((v) => typeof v === 'number' && Number.isFinite(v))
+    ) {
+      return false;
+    }
+  }
+  if (state.turnCaptured !== undefined) {
+    if (!Array.isArray(state.turnCaptured) || !state.turnCaptured.every((id) => typeof id === 'string')) {
+      return false;
+    }
+  }
+  if (state.openingEvents !== undefined && !Array.isArray(state.openingEvents)) {
+    return false;
+  }
 
   if (!Array.isArray(state.deck) || !state.deck.every((id) => typeof id === 'string')) {
     return false;
@@ -139,14 +221,16 @@ export function validateGameState(state) {
     if (!Array.isArray(pile.bonusCards) || !pile.bonusCards.every((id) => typeof id === 'string')) {
       return false;
     }
-    if (pile.ppukOwner !== null && pile.ppukOwner !== 0 && pile.ppukOwner !== 1) {
+    if (
+      pile.ppukOwner !== null &&
+      (!Number.isInteger(pile.ppukOwner) || pile.ppukOwner < 0 || pile.ppukOwner >= playerCount)
+    ) {
       return false;
     }
   }
 
-  if (!Array.isArray(state.players) || state.players.length !== 2) return false;
-  if (!validatePlayerState(state.players[0]) || !validatePlayerState(state.players[1])) {
-    return false;
+  for (let i = 0; i < playerCount; i += 1) {
+    if (!validatePlayerState(state.players[i])) return false;
   }
 
   if (!validatePendingTurn(state.pendingTurn, state.phase)) return false;
@@ -159,13 +243,16 @@ export function validateGameState(state) {
     return false;
   }
 
-  // Verify card conservation: all 51 known cards present exactly once
+  // Verify card conservation: all cards matching rules.bonusCards present exactly once
   try {
+    const expectedIds = getDeckIds(effectiveRules.bonusCards);
+    const expectedSet = new Set(expectedIds);
     const ids = collectAllCardIdsInState(state);
-    if (ids.length !== ALL_CARD_IDS.length) return false;
+    if (ids.length !== expectedIds.length) return false;
     const seen = new Set();
     for (const id of ids) {
       getCard(id);
+      if (!expectedSet.has(id)) return false;
       if (seen.has(id)) return false;
       seen.add(id);
     }
@@ -176,28 +263,11 @@ export function validateGameState(state) {
   return true;
 }
 
-export function validateSavedData(raw) {
-  if (!isPlainObject(raw)) return null;
-  if (raw.version !== STORE_VERSION) return null;
-
-  if (
-    !Array.isArray(raw.nyang) ||
-    raw.nyang.length !== 2 ||
-    !isNonNegFinite(raw.nyang[0]) ||
-    !isNonNegFinite(raw.nyang[1])
-  ) {
-    return null;
-  }
-
-  if (!VALID_LEVELS.has(raw.selectedLevel)) return null;
-  if (raw.nextFirstPlayer !== 0 && raw.nextFirstPlayer !== 1) return null;
-  if (!isPosInt(raw.nextStakeMultiplier)) return null;
-  if (typeof raw.soundEnabled !== 'boolean') return null;
-
-  if (!isPlainObject(raw.stats) || !isPlainObject(raw.stats.byLevel)) return null;
-  const byLevel = {};
+function parseByLevelObject(rawByLevel) {
+  if (!isPlainObject(rawByLevel)) return null;
+  const out = {};
   for (const lv of [1, 2, 3]) {
-    const rec = raw.stats.byLevel[lv] ?? raw.stats.byLevel[String(lv)];
+    const rec = rawByLevel[lv] ?? rawByLevel[String(lv)];
     if (
       !isPlainObject(rec) ||
       !isNonNegInt(rec.wins) ||
@@ -206,8 +276,110 @@ export function validateSavedData(raw) {
     ) {
       return null;
     }
-    byLevel[lv] = { wins: rec.wins, losses: rec.losses, draws: rec.draws };
+    out[lv] = { wins: rec.wins, losses: rec.losses, draws: rec.draws };
   }
+  return out;
+}
+
+function normalizeCustomRules(rawList) {
+  if (!Array.isArray(rawList)) return [];
+  const out = [];
+  const seenIds = new Set();
+  for (const item of rawList) {
+    if (out.length >= MAX_CUSTOM_RULES) break;
+    if (!isPlainObject(item)) continue;
+    if (typeof item.id !== 'string' || !item.id.trim() || seenIds.has(item.id)) continue;
+    if (typeof item.name !== 'string') continue;
+    const name = item.name.trim().slice(0, MAX_CUSTOM_NAME_LEN);
+    if (!name) continue;
+    const pc = VALID_PLAYER_COUNTS.has(item.playerCount) ? item.playerCount : 2;
+    const rules = normalizeRules(item.rules, pc);
+    seenIds.add(item.id);
+    out.push({ id: item.id, name, playerCount: pc, rules });
+  }
+  return out;
+}
+
+function normalizeRuleConfig(rawConfig, playerCount, customRules) {
+  if (!isPlainObject(rawConfig)) {
+    return createDefaultRuleConfig(playerCount);
+  }
+  const rules = normalizeRules(rawConfig.rules, playerCount);
+  const presetId = typeof rawConfig.presetId === 'string' ? rawConfig.presetId : 'custom';
+
+  const preset = getPresetById(presetId);
+  if (preset) {
+    return {
+      presetId: preset.id,
+      ruleName: preset.name,
+      rules,
+    };
+  }
+
+  const custom = customRules.find((c) => c.id === presetId);
+  if (custom) {
+    return {
+      presetId: custom.id,
+      ruleName: custom.name,
+      rules,
+    };
+  }
+
+  const fallbackName =
+    typeof rawConfig.ruleName === 'string' && rawConfig.ruleName.trim()
+      ? rawConfig.ruleName.trim().slice(0, MAX_CUSTOM_NAME_LEN)
+      : '직접 설정';
+  return {
+    presetId: 'custom',
+    ruleName: fallbackName,
+    rules,
+  };
+}
+
+export function validateSavedData(raw) {
+  if (!isPlainObject(raw)) return null;
+  if (raw.version !== STORE_VERSION) return null;
+
+  // Backward-compatible: accept 2-element (old) or 3-element nyang
+  if (
+    !Array.isArray(raw.nyang) ||
+    (raw.nyang.length !== 2 && raw.nyang.length !== 3) ||
+    !raw.nyang.every((v) => isNonNegFinite(v))
+  ) {
+    return null;
+  }
+  const nyang = [
+    Math.floor(raw.nyang[0]),
+    Math.floor(raw.nyang[1]),
+    raw.nyang.length === 3 ? Math.floor(raw.nyang[2]) : STARTING_NYANG,
+  ];
+
+  if (!VALID_LEVELS.has(raw.selectedLevel)) return null;
+  if (!Number.isInteger(raw.nextFirstPlayer) || raw.nextFirstPlayer < 0 || raw.nextFirstPlayer > 2) {
+    return null;
+  }
+  if (!isPosInt(raw.nextStakeMultiplier)) return null;
+  if (typeof raw.soundEnabled !== 'boolean') return null;
+
+  if (!isPlainObject(raw.stats)) return null;
+  const byLevel = parseByLevelObject(raw.stats.byLevel);
+  if (!byLevel) return null;
+
+  let byPlayerCount;
+  if (isPlainObject(raw.stats.byPlayerCount)) {
+    const pc2 = parseByLevelObject(raw.stats.byPlayerCount[2] ?? raw.stats.byPlayerCount['2']);
+    const pc3 = parseByLevelObject(raw.stats.byPlayerCount[3] ?? raw.stats.byPlayerCount['3']);
+    byPlayerCount = {
+      2: pc2 ?? deepClone(byLevel),
+      3: pc3 ?? createEmptyByLevel(),
+    };
+  } else {
+    byPlayerCount = {
+      2: deepClone(byLevel),
+      3: createEmptyByLevel(),
+    };
+  }
+
   if (
     !isNonNegInt(raw.stats.currentStreak) ||
     !isNonNegInt(raw.stats.bestStreak) ||
@@ -225,12 +397,29 @@ export function validateSavedData(raw) {
     if (typeof ag.settled !== 'boolean') return null;
     if (!isNonNegFinite(ag.lastTransfer)) return null;
     if (!validateGameState(ag.state)) return null;
+
+    let lastPayments = null;
+    if (
+      Array.isArray(ag.lastPayments) &&
+      ag.lastPayments.length === ag.state.players.length &&
+      ag.lastPayments.every((v) => typeof v === 'number' && Number.isFinite(v))
+    ) {
+      lastPayments = ag.lastPayments.map((v) => Math.trunc(v));
+    }
+
+    const ruleName =
+      typeof ag.ruleName === 'string' && ag.ruleName.trim()
+        ? ag.ruleName.trim().slice(0, MAX_CUSTOM_NAME_LEN)
+        : '표준';
+
     activeGame = {
       roundId: ag.roundId,
       aiLevel: ag.aiLevel,
+      ruleName,
       state: deepClone(ag.state),
       settled: ag.settled,
       lastTransfer: ag.lastTransfer,
+      lastPayments,
     };
   }
 
@@ -246,17 +435,31 @@ export function validateSavedData(raw) {
   }
 
   const animSpeed = VALID_SPEEDS.has(raw.animSpeed) ? raw.animSpeed : 'normal';
+  const playerCount = VALID_PLAYER_COUNTS.has(raw.playerCount) ? raw.playerCount : 2;
+  const pointValue = VALID_POINT_SET.has(raw.pointValue) ? raw.pointValue : 100;
+  const customRules = normalizeCustomRules(raw.customRules);
+
+  const rawRuleSettings = isPlainObject(raw.ruleSettings) ? raw.ruleSettings : {};
+  const ruleSettings = {
+    2: normalizeRuleConfig(rawRuleSettings[2] ?? rawRuleSettings['2'], 2, customRules),
+    3: normalizeRuleConfig(rawRuleSettings[3] ?? rawRuleSettings['3'], 3, customRules),
+  };
 
   return {
     version: STORE_VERSION,
-    nyang: [Math.floor(raw.nyang[0]), Math.floor(raw.nyang[1])],
+    nyang,
     selectedLevel: raw.selectedLevel,
+    playerCount,
+    pointValue,
     nextFirstPlayer: raw.nextFirstPlayer,
     nextStakeMultiplier: raw.nextStakeMultiplier,
     soundEnabled: raw.soundEnabled,
     animSpeed,
+    ruleSettings,
+    customRules,
     stats: {
-      byLevel,
+      byLevel: deepClone(byPlayerCount[2]),
+      byPlayerCount,
       currentStreak: raw.stats.currentStreak,
       bestStreak: Math.max(raw.stats.bestStreak, raw.stats.currentStreak),
       maxWinNyang: Math.floor(raw.stats.maxWinNyang),
@@ -280,6 +483,69 @@ function getDefaultBrowserStorage() {
 function generateRoundId() {
   const rand = Math.floor(Math.random() * 0xffffffff).toString(36);
   return `r-${Date.now().toString(36)}-${rand}`;
+}
+
+function generateCustomRuleId() {
+  const rand = Math.floor(Math.random() * 0xffffffff).toString(36);
+  return `custom-${Date.now().toString(36)}-${rand}`;
+}
+
+/**
+ * Applies `payments` (length N, sum 0) to `nyang` without letting any player drop below 0.
+ * Mirrors 2-player bankruptcy clamping while conserving total nyang across 2 or 3 players.
+ */
+function computeCappedDeltas(rawPayments, nyang, preferredWinner = null) {
+  const n = rawPayments.length;
+  const deltas = Array(n).fill(0);
+  let totalOwed = 0;
+  let totalPaid = 0;
+  const receivers = [];
+
+  for (let i = 0; i < n; i += 1) {
+    const p = Math.trunc(rawPayments[i] || 0);
+    if (p < 0) {
+      const owed = -p;
+      const paid = Math.min(owed, Math.max(0, nyang[i]));
+      deltas[i] = -paid;
+      totalOwed += owed;
+      totalPaid += paid;
+    } else if (p > 0) {
+      receivers.push({ index: i, expected: p });
+    }
+  }
+
+  if (receivers.length === 0 || totalPaid === 0) {
+    return deltas;
+  }
+
+  if (totalPaid >= totalOwed) {
+    for (const r of receivers) {
+      deltas[r.index] = r.expected;
+    }
+    return deltas;
+  }
+
+  if (receivers.length === 1) {
+    deltas[receivers[0].index] = totalPaid;
+    return deltas;
+  }
+
+  const totalExpected = receivers.reduce((s, r) => s + r.expected, 0);
+  let distributed = 0;
+  for (const r of receivers) {
+    const share = Math.floor((totalPaid * r.expected) / totalExpected);
+    deltas[r.index] = share;
+    distributed += share;
+  }
+
+  const remainder = totalPaid - distributed;
+  if (remainder > 0) {
+    const preferred =
+      receivers.find((r) => r.index === preferredWinner) || receivers[0];
+    deltas[preferred.index] += remainder;
+  }
+
+  return deltas;
 }
 
 /**
@@ -359,6 +625,20 @@ export function createStore(storage) {
     return getData();
   }
 
+  function setPlayerCount(count) {
+    if (!VALID_PLAYER_COUNTS.has(count)) return getData();
+    data.playerCount = count;
+    save();
+    return getData();
+  }
+
+  function setPointValue(value) {
+    if (!VALID_POINT_SET.has(value)) return getData();
+    data.pointValue = value;
+    save();
+    return getData();
+  }
+
   function setSoundEnabled(enabled) {
     data.soundEnabled = Boolean(enabled);
     save();
@@ -368,6 +648,109 @@ export function createStore(storage) {
   function setAnimSpeed(speed) {
     if (!VALID_SPEEDS.has(speed)) return getData();
     data.animSpeed = speed;
+    save();
+    return getData();
+  }
+
+  function getRuleConfig(playerCount = data.playerCount) {
+    const pc = VALID_PLAYER_COUNTS.has(playerCount) ? playerCount : 2;
+    return deepClone(data.ruleSettings[pc]);
+  }
+
+  function applyPreset(playerCount, presetId) {
+    const pc = VALID_PLAYER_COUNTS.has(playerCount) ? playerCount : 2;
+    const preset = getPresetById(presetId);
+    if (!preset) return getData();
+    data.ruleSettings[pc] = {
+      presetId: preset.id,
+      ruleName: preset.name,
+      rules: getPresetRules(preset.id, pc),
+    };
+    save();
+    return getData();
+  }
+
+  function setRuleOption(playerCount, key, value) {
+    const pc = VALID_PLAYER_COUNTS.has(playerCount) ? playerCount : 2;
+    const current = data.ruleSettings[pc]?.rules || DEFAULT_RULES(pc);
+    const nextRules = normalizeRules({ ...current, [key]: value }, pc);
+    data.ruleSettings[pc] = {
+      presetId: 'custom',
+      ruleName: '직접 설정',
+      rules: nextRules,
+    };
+    save();
+    return getData();
+  }
+
+  function resetRulesToStandard(playerCount = data.playerCount) {
+    return applyPreset(playerCount, 'standard');
+  }
+
+  function saveCustomRule({ name, playerCount = data.playerCount, rules = null }) {
+    const pc = VALID_PLAYER_COUNTS.has(playerCount) ? playerCount : 2;
+    const trimmed = typeof name === 'string' ? name.trim().slice(0, MAX_CUSTOM_NAME_LEN) : '';
+    if (!trimmed) {
+      return { ok: false, reason: 'empty', data: getData() };
+    }
+
+    const normalized = normalizeRules(rules ?? data.ruleSettings[pc]?.rules, pc);
+    const existingIdx = data.customRules.findIndex(
+      (c) => c.name === trimmed && c.playerCount === pc,
+    );
+
+    let item;
+    if (existingIdx !== -1) {
+      item = {
+        ...data.customRules[existingIdx],
+        rules: normalized,
+      };
+      data.customRules[existingIdx] = item;
+    } else {
+      if (data.customRules.length >= MAX_CUSTOM_RULES) {
+        return { ok: false, reason: 'limit', data: getData() };
+      }
+      item = {
+        id: generateCustomRuleId(),
+        name: trimmed,
+        playerCount: pc,
+        rules: normalized,
+      };
+      data.customRules.push(item);
+    }
+
+    data.ruleSettings[pc] = {
+      presetId: item.id,
+      ruleName: item.name,
+      rules: deepClone(normalized),
+    };
+    save();
+    return { ok: true, item: deepClone(item), data: getData() };
+  }
+
+  function applyCustomRule(playerCount, customId) {
+    const pc = VALID_PLAYER_COUNTS.has(playerCount) ? playerCount : 2;
+    const item = data.customRules.find((c) => c.id === customId);
+    if (!item) return getData();
+    data.ruleSettings[pc] = {
+      presetId: item.id,
+      ruleName: item.name,
+      rules: normalizeRules(item.rules, pc),
+    };
+    save();
+    return getData();
+  }
+
+  function deleteCustomRule(customId) {
+    const idx = data.customRules.findIndex((c) => c.id === customId);
+    if (idx === -1) return getData();
+    data.customRules.splice(idx, 1);
+    for (const pc of [2, 3]) {
+      if (data.ruleSettings[pc]?.presetId === customId) {
+        data.ruleSettings[pc].presetId = 'custom';
+        data.ruleSettings[pc].ruleName = '직접 설정';
+      }
+    }
     save();
     return getData();
   }
@@ -386,12 +769,20 @@ export function createStore(storage) {
   }
 
   /**
-   * Ensures both players have positive nyang before starting a non-resumed new game.
-   * Keeps existing nyang unless either side is at 0.
+   * Ensures all participating players have positive nyang before starting a non-resumed new game.
+   * Keeps existing nyang unless any participating player is at 0.
    */
-  function prepareNewGameNyang() {
-    if (data.nyang[0] <= 0 || data.nyang[1] <= 0) {
-      data.nyang = [STARTING_NYANG, STARTING_NYANG];
+  function prepareNewGameNyang(playerCount = data.playerCount) {
+    const pc = VALID_PLAYER_COUNTS.has(playerCount) ? playerCount : 2;
+    let bankrupt = false;
+    for (let i = 0; i < pc; i += 1) {
+      if (data.nyang[i] <= 0) {
+        bankrupt = true;
+        break;
+      }
+    }
+    if (bankrupt) {
+      data.nyang = [STARTING_NYANG, STARTING_NYANG, STARTING_NYANG];
       data.nextFirstPlayer = 0;
       data.nextStakeMultiplier = 1;
       save();
@@ -400,14 +791,27 @@ export function createStore(storage) {
     return false;
   }
 
-  function startRound({ state, aiLevel = data.selectedLevel, roundId = generateRoundId() }) {
+  function startRound({
+    state,
+    aiLevel = data.selectedLevel,
+    ruleName = null,
+    roundId = generateRoundId(),
+  }) {
     const level = VALID_LEVELS.has(aiLevel) ? aiLevel : data.selectedLevel;
+    const pc = Array.isArray(state?.players) && state.players.length === 3 ? 3 : 2;
+    const resolvedRuleName =
+      typeof ruleName === 'string' && ruleName.trim()
+        ? ruleName.trim().slice(0, MAX_CUSTOM_NAME_LEN)
+        : data.ruleSettings[pc]?.ruleName || '표준';
+
     data.activeGame = {
       roundId: String(roundId),
       aiLevel: level,
+      ruleName: resolvedRuleName,
       state: deepClone(state),
       settled: false,
       lastTransfer: 0,
+      lastPayments: null,
     };
     save();
     return getActiveGame();
@@ -422,29 +826,54 @@ export function createStore(storage) {
 
   /**
    * Settles the current ended round at most once.
-   * Updates nyang, nextFirstPlayer, nextStakeMultiplier, and stats for activeGame.aiLevel.
+   * Applies result.payments (clamping so no player goes below 0),
+   * updates nextFirstPlayer, nextStakeMultiplier, and stats for activeGame's playerCount & aiLevel.
    */
   function settleActiveGame() {
     const ag = data.activeGame;
     if (!ag || !ag.state || ag.state.phase !== 'ended' || !ag.state.result) {
-      return { settled: false, actualTransfer: ag?.lastTransfer ?? 0, data: getData() };
+      return {
+        settled: false,
+        actualTransfer: ag?.lastTransfer ?? 0,
+        actualPayments: ag?.lastPayments ? ag.lastPayments.slice() : null,
+        data: getData(),
+      };
     }
 
     if (ag.settled || data.settledRoundIds.includes(ag.roundId)) {
       ag.settled = true;
-      return { settled: false, actualTransfer: ag.lastTransfer, data: getData() };
+      return {
+        settled: false,
+        actualTransfer: ag.lastTransfer,
+        actualPayments: ag.lastPayments ? ag.lastPayments.slice() : null,
+        data: getData(),
+      };
     }
 
     const state = ag.state;
     const result = state.result;
-    const levelStats = data.stats.byLevel[ag.aiLevel];
+    const playerCount = state.players.length === 3 ? 3 : 2;
+    const levelStats = data.stats.byPlayerCount[playerCount][ag.aiLevel];
+
+    let rawPayments;
+    if (Array.isArray(result.payments) && result.payments.length === playerCount) {
+      rawPayments = result.payments;
+    } else if (result.winner !== null && result.loser !== null) {
+      rawPayments = Array(playerCount).fill(0);
+      rawPayments[result.winner] = result.money;
+      rawPayments[result.loser] = -result.money;
+    } else {
+      rawPayments = Array(playerCount).fill(0);
+    }
+
+    const actualPayments = computeCappedDeltas(rawPayments, data.nyang, result.winner);
+    for (let i = 0; i < playerCount; i += 1) {
+      data.nyang[i] += actualPayments[i];
+    }
 
     let actualTransfer = 0;
-
-    if (result.winner !== null && result.loser !== null) {
-      actualTransfer = Math.min(result.money, data.nyang[result.loser]);
-      data.nyang[result.winner] += actualTransfer;
-      data.nyang[result.loser] -= actualTransfer;
+    if (result.winner !== null && result.winner !== undefined) {
+      actualTransfer = Math.max(0, actualPayments[result.winner]);
       data.nextFirstPlayer = result.winner;
       data.nextStakeMultiplier = result.nextStakeMultiplier ?? 1;
 
@@ -454,47 +883,59 @@ export function createStore(storage) {
         if (data.stats.currentStreak > data.stats.bestStreak) {
           data.stats.bestStreak = data.stats.currentStreak;
         }
-        if (actualTransfer > data.stats.maxWinNyang) {
-          data.stats.maxWinNyang = actualTransfer;
+        if (actualPayments[0] > data.stats.maxWinNyang) {
+          data.stats.maxWinNyang = actualPayments[0];
         }
       } else {
         levelStats.losses += 1;
         data.stats.currentStreak = 0;
       }
     } else {
-      // 나가리: 선 유지, 다음 판 배수 이월, 연승은 유지
-      actualTransfer = 0;
+      // 나가리: 선 유지, 다음 판 배수 이월, 연승은 유지 (즉시 보상은 위에서 이미 반영)
+      actualTransfer = Math.max(0, actualPayments[0]);
       data.nextFirstPlayer = state.firstPlayer;
-      data.nextStakeMultiplier = result.nextStakeMultiplier ?? state.stakeMultiplier * 2;
+      const defaultNextStake =
+        state.rules?.nagariDouble === false ? state.stakeMultiplier : state.stakeMultiplier * 2;
+      data.nextStakeMultiplier = result.nextStakeMultiplier ?? defaultNextStake;
       levelStats.draws += 1;
+    }
+
+    if (playerCount === 2) {
+      data.stats.byLevel[ag.aiLevel] = { ...levelStats };
     }
 
     ag.settled = true;
     ag.lastTransfer = actualTransfer;
+    ag.lastPayments = actualPayments.slice();
     recordSettledId(ag.roundId);
     save();
 
-    return { settled: true, actualTransfer, data: getData() };
+    return { settled: true, actualTransfer, actualPayments, data: getData() };
   }
 
   /**
-   * Abandons an in-progress round: records 1 loss to THAT round's aiLevel (not selectedLevel),
-   * resets currentStreak to 0, leaves nyang untouched, and clears activeGame.
+   * Abandons an in-progress round: records 1 loss to THAT round's playerCount & aiLevel
+   * (not selectedLevel), resets currentStreak to 0, leaves nyang untouched, and clears activeGame.
    */
   function forfeitActiveGame() {
     if (!hasInProgressGame()) {
-      return { forfeited: false, forfeitedLevel: null, data: getData() };
+      return { forfeited: false, forfeitedLevel: null, forfeitedPlayerCount: null, data: getData() };
     }
 
     const ag = data.activeGame;
     const forfeitedLevel = ag.aiLevel;
-    data.stats.byLevel[forfeitedLevel].losses += 1;
+    const forfeitedPlayerCount = ag.state.players.length === 3 ? 3 : 2;
+    const levelStats = data.stats.byPlayerCount[forfeitedPlayerCount][forfeitedLevel];
+    levelStats.losses += 1;
+    if (forfeitedPlayerCount === 2) {
+      data.stats.byLevel[forfeitedLevel] = { ...levelStats };
+    }
     data.stats.currentStreak = 0;
     recordSettledId(ag.roundId);
     data.activeGame = null;
     save();
 
-    return { forfeited: true, forfeitedLevel, data: getData() };
+    return { forfeited: true, forfeitedLevel, forfeitedPlayerCount, data: getData() };
   }
 
   function clearActiveGame() {
@@ -504,7 +945,7 @@ export function createStore(storage) {
   }
 
   function resetBankruptMatch() {
-    data.nyang = [STARTING_NYANG, STARTING_NYANG];
+    data.nyang = [STARTING_NYANG, STARTING_NYANG, STARTING_NYANG];
     data.nextFirstPlayer = 0;
     data.nextStakeMultiplier = 1;
     data.activeGame = null;
@@ -516,10 +957,19 @@ export function createStore(storage) {
     const keepSound = data.soundEnabled;
     const keepLevel = data.selectedLevel;
     const keepSpeed = data.animSpeed;
+    const keepPlayerCount = data.playerCount;
+    const keepPointValue = data.pointValue;
+    const keepRuleSettings = deepClone(data.ruleSettings);
+    const keepCustomRules = deepClone(data.customRules);
+
     data = createDefaultData();
     data.soundEnabled = keepSound;
     data.selectedLevel = keepLevel;
     data.animSpeed = keepSpeed;
+    data.playerCount = keepPlayerCount;
+    data.pointValue = keepPointValue;
+    data.ruleSettings = keepRuleSettings;
+    data.customRules = keepCustomRules;
     save();
     return getData();
   }
@@ -532,8 +982,17 @@ export function createStore(storage) {
     save,
     getData,
     setSelectedLevel,
+    setPlayerCount,
+    setPointValue,
     setSoundEnabled,
     setAnimSpeed,
+    getRuleConfig,
+    applyPreset,
+    setRuleOption,
+    resetRulesToStandard,
+    saveCustomRule,
+    applyCustomRule,
+    deleteCustomRule,
     hasInProgressGame,
     getActiveGame,
     prepareNewGameNyang,

@@ -6,7 +6,6 @@ import { createStore } from './store.js';
 import { createSoundEngine } from './sound.js';
 import { SPEED_SCALES, buildAnimationPlan, createAnimator } from './anim.js';
 
-const POINT_VALUE = 100;
 const OPPONENT_DELAY_MS = 450;
 const AUTO_PLAYER_DELAY_MS = 350;
 
@@ -47,10 +46,23 @@ if (typeof document !== 'undefined') {
   document.addEventListener('keydown', unlockSoundOnGesture, { passive: true });
 }
 
+const initialActive = store.getActiveGame();
+
 const model = {
   showStart: true,
+  showSettings: false,
+  settingsPlayerCount: initialSaved.playerCount,
+  settingsMessage: '',
+  showGameMenu: false,
+  showRoundRules: false,
   selectedLevel: initialSaved.selectedLevel,
+  playerCount: initialSaved.playerCount,
+  pointValue: initialSaved.pointValue,
+  ruleSettings: initialSaved.ruleSettings,
+  customRules: initialSaved.customRules,
   roundLevel: initialSaved.selectedLevel,
+  roundPlayerCount: initialSaved.playerCount,
+  roundRuleName: initialActive?.ruleName || initialSaved.ruleSettings[initialSaved.playerCount]?.ruleName || '표준',
   autoPlay: false,
   soundEnabled: initialSaved.soundEnabled,
   animSpeed: initialSaved.animSpeed,
@@ -59,7 +71,8 @@ const model = {
   nextStakeMultiplier: initialSaved.nextStakeMultiplier,
   stats: initialSaved.stats,
   hasInProgressGame: store.hasInProgressGame(),
-  inProgressLevel: store.getActiveGame()?.aiLevel ?? null,
+  inProgressLevel: initialActive?.aiLevel ?? null,
+  inProgressPlayerCount: initialActive?.state?.players?.length ?? null,
   urlSeed: parseUrlSeed(),
   urlSeedConsumed: false,
   gameState: null,
@@ -68,7 +81,9 @@ const model = {
   viewingCapturedPlayer: null,
   confirmDialog: null,
   lastTransfer: 0,
+  lastPayments: null,
   isAnimating: false,
+  hint: null,
 };
 
 let aiTimerId = null;
@@ -83,6 +98,10 @@ function clearScheduledTurn() {
 function syncModelFromStore() {
   const saved = store.getData();
   model.selectedLevel = saved.selectedLevel;
+  model.playerCount = saved.playerCount;
+  model.pointValue = saved.pointValue;
+  model.ruleSettings = saved.ruleSettings;
+  model.customRules = saved.customRules;
   model.soundEnabled = saved.soundEnabled;
   model.animSpeed = saved.animSpeed;
   model.nyang = saved.nyang;
@@ -90,9 +109,15 @@ function syncModelFromStore() {
   model.nextStakeMultiplier = saved.nextStakeMultiplier;
   model.stats = saved.stats;
   model.hasInProgressGame = store.hasInProgressGame();
-  model.inProgressLevel = store.getActiveGame()?.aiLevel ?? null;
-  if (saved.activeGame) {
-    model.lastTransfer = saved.activeGame.lastTransfer;
+  const active = store.getActiveGame();
+  model.inProgressLevel = active?.aiLevel ?? null;
+  model.inProgressPlayerCount = active?.state?.players?.length ?? null;
+  if (active) {
+    model.lastTransfer = active.lastTransfer;
+    model.lastPayments = active.lastPayments ?? null;
+    if (active.ruleName) {
+      model.roundRuleName = active.ruleName;
+    }
   }
 }
 
@@ -111,7 +136,7 @@ function syncLegalActions() {
 function playEndOutcomeSound(result) {
   if (!result || result.reason === 'nagari') return;
   if (result.winner === 0) sound.play('win');
-  else if (result.winner === 1) sound.play('lose');
+  else if (result.winner !== null && result.winner !== undefined) sound.play('lose');
 }
 
 function scheduleAutomatedTurnIfNeeded() {
@@ -120,6 +145,9 @@ function scheduleAutomatedTurnIfNeeded() {
   if (
     !state ||
     model.showStart ||
+    model.showSettings ||
+    model.showGameMenu ||
+    model.showRoundRules ||
     model.isAnimating ||
     model.viewingCapturedPlayer !== null ||
     model.confirmDialog !== null ||
@@ -128,7 +156,7 @@ function scheduleAutomatedTurnIfNeeded() {
     return;
   }
 
-  const isOpponentTurn = state.currentPlayer === 1;
+  const isOpponentTurn = state.currentPlayer !== 0;
   const isAutoHumanTurn = state.currentPlayer === 0 && model.autoPlay;
 
   if (!isOpponentTurn && !isAutoHumanTurn) {
@@ -136,8 +164,7 @@ function scheduleAutomatedTurnIfNeeded() {
   }
 
   const baseDelay = isOpponentTurn ? OPPONENT_DELAY_MS : AUTO_PLAYER_DELAY_MS;
-  const delay =
-    Math.round(baseDelay * SPEED_SCALES[model.animSpeed]);
+  const delay = Math.round(baseDelay * SPEED_SCALES[model.animSpeed]);
   aiTimerId = setTimeout(() => {
     aiTimerId = null;
     runAutomatedStep();
@@ -147,6 +174,7 @@ function scheduleAutomatedTurnIfNeeded() {
 function describeHint(safeView, action) {
   if (action.type === 'go') return '추천: 고 — 점수를 더 노려 볼 만합니다.';
   if (action.type === 'stop') return '추천: 스톱 — 지금 끝내는 편이 안전합니다.';
+  if (action.type === 'nagari') return '추천: 나가리 — 승자 없이 다음 판 배수를 2배로 넘깁니다.';
   if (action.type === 'chooseMatch') return '추천 표시한 패를 먹는 것이 좋습니다.';
   if (action.type === 'bomb') return `추천: ${action.month}월 폭탄`;
   if (action.type === 'flip') return '추천: 손패를 아끼고 뒤집기만';
@@ -164,6 +192,9 @@ function runAutomatedStep() {
   if (
     !state ||
     model.showStart ||
+    model.showSettings ||
+    model.showGameMenu ||
+    model.showRoundRules ||
     model.isAnimating ||
     model.viewingCapturedPlayer !== null ||
     model.confirmDialog !== null ||
@@ -177,7 +208,7 @@ function runAutomatedStep() {
     return;
   }
 
-  const level = playerIdx === 1 ? model.roundLevel : 2;
+  const level = playerIdx !== 0 ? model.roundLevel : 2;
   const safeView = makeView(state, playerIdx);
   const action = chooseAction(safeView, level, Math.random);
   executeAction(action);
@@ -190,6 +221,8 @@ async function executeAction(action) {
   clearScheduledTurn();
   model.pendingShakeCardId = null;
   model.viewingCapturedPlayer = null;
+  model.showGameMenu = false;
+  model.showRoundRules = false;
 
   // Capture DOM coordinates BEFORE state updates
   const positions = animator.capturePositions();
@@ -207,6 +240,8 @@ async function executeAction(action) {
   const plan = buildAnimationPlan(events, {
     reducedMotion: animator.isReducedMotion(),
     speed: model.animSpeed,
+    pointValue: prevState.pointValue,
+    playerCount: prevState.players.length,
   });
 
   model.isAnimating = true;
@@ -242,10 +277,15 @@ async function startNewRound() {
   model.pendingShakeCardId = null;
   model.viewingCapturedPlayer = null;
   model.confirmDialog = null;
+  model.showGameMenu = false;
+  model.showRoundRules = false;
   model.lastTransfer = 0;
+  model.lastPayments = null;
 
-  // Carry over saved nyang; reset to 100,000 each only if either side is 0
-  store.prepareNewGameNyang();
+  const playerCount = model.roundPlayerCount === 3 ? 3 : 2;
+
+  // Carry over saved nyang; reset to 100,000 each only if any participating side is 0
+  store.prepareNewGameNyang(playerCount);
   syncModelFromStore();
 
   let seed;
@@ -256,15 +296,26 @@ async function startNewRound() {
     seed = generateFreshSeed();
   }
 
+  const ruleCfg = store.getRuleConfig(playerCount);
+  model.roundRuleName = ruleCfg.ruleName;
+
+  const firstPlayer = model.nextFirstPlayer < playerCount ? model.nextFirstPlayer : 0;
+
   const gameState = createGame({
     seed,
-    firstPlayer: model.nextFirstPlayer,
+    players: playerCount,
+    firstPlayer,
     stakeMultiplier: model.nextStakeMultiplier,
-    pointValue: POINT_VALUE,
+    pointValue: model.pointValue,
+    rules: ruleCfg.rules,
   });
 
   model.gameState = gameState;
-  store.startRound({ state: gameState, aiLevel: model.roundLevel });
+  store.startRound({
+    state: gameState,
+    aiLevel: model.roundLevel,
+    ruleName: ruleCfg.ruleName,
+  });
 
   if (gameState.phase === 'ended') {
     store.settleActiveGame();
@@ -276,9 +327,27 @@ async function startNewRound() {
   view.render(model);
 
   const positions = animator.capturePositions();
-  const dealResult = await animator.runDeal({ positions, speed: model.animSpeed });
+  const dealResult = await animator.runDeal({
+    positions,
+    speed: model.animSpeed,
+    playerCount,
+  });
   if (dealResult.cancelled) {
     return;
+  }
+
+  // Opening reward events (e.g. openingPiReward) announced right after dealing
+  if (Array.isArray(gameState.openingEvents) && gameState.openingEvents.length > 0) {
+    const openPlan = buildAnimationPlan(gameState.openingEvents, {
+      reducedMotion: animator.isReducedMotion(),
+      speed: model.animSpeed,
+      pointValue: gameState.pointValue,
+      playerCount,
+    });
+    const openRes = await animator.runPlan(openPlan, { positions });
+    if (openRes.cancelled) {
+      return;
+    }
   }
 
   // If immediate chongtong win occurred on deal, play chongtong callout
@@ -286,6 +355,8 @@ async function startNewRound() {
     const ctPlan = buildAnimationPlan([{ type: 'gameEnded', result: gameState.result }], {
       reducedMotion: animator.isReducedMotion(),
       speed: model.animSpeed,
+      pointValue: gameState.pointValue,
+      playerCount,
     });
     const ctRes = await animator.runPlan(ctPlan, { positions });
     if (ctRes.cancelled) {
@@ -306,12 +377,21 @@ async function startNewRound() {
 
 function beginNewGameFromMenu() {
   model.showStart = false;
+  model.showSettings = false;
   model.autoPlay = false;
   model.roundLevel = model.selectedLevel;
+  model.roundPlayerCount = model.playerCount;
   startNewRound();
 }
 
 const view = createView({
+  onSelectPlayerCount(count) {
+    store.setPlayerCount(count);
+    syncModelFromStore();
+    model.settingsPlayerCount = model.playerCount;
+    view.render(model);
+  },
+
   onSelectLevel(level) {
     store.setSelectedLevel(level);
     syncModelFromStore();
@@ -342,6 +422,89 @@ const view = createView({
     }
   },
 
+  onOpenSettings() {
+    model.settingsPlayerCount = model.playerCount;
+    model.settingsMessage = '';
+    model.showSettings = true;
+    view.render(model);
+  },
+
+  onCloseSettings() {
+    model.showSettings = false;
+    model.settingsMessage = '';
+    view.render(model);
+  },
+
+  onSwitchSettingsPlayerCount(count) {
+    if (count !== 2 && count !== 3) return;
+    model.settingsPlayerCount = count;
+    model.settingsMessage = '';
+    store.setPlayerCount(count);
+    syncModelFromStore();
+    view.render(model);
+  },
+
+  onSelectPointValue(value) {
+    store.setPointValue(value);
+    model.settingsMessage = '';
+    syncModelFromStore();
+    view.render(model);
+  },
+
+  onApplyPreset(presetId) {
+    store.applyPreset(model.settingsPlayerCount, presetId);
+    model.settingsMessage = '';
+    syncModelFromStore();
+    view.render(model);
+  },
+
+  onChangeRuleOption(key, value) {
+    store.setRuleOption(model.settingsPlayerCount, key, value);
+    model.settingsMessage = '';
+    syncModelFromStore();
+    view.render(model);
+  },
+
+  onResetRulesToStandard() {
+    store.resetRulesToStandard(model.settingsPlayerCount);
+    model.settingsMessage = '';
+    syncModelFromStore();
+    view.render(model);
+  },
+
+  onSaveCustomRule(name) {
+    const res = store.saveCustomRule({
+      name,
+      playerCount: model.settingsPlayerCount,
+    });
+    if (!res.ok) {
+      model.settingsMessage =
+        res.reason === 'limit'
+          ? '우리 집 규칙은 최대 5개까지 저장할 수 있습니다. 기존 규칙을 삭제한 뒤 저장하세요.'
+          : '규칙 이름을 입력하세요.';
+      view.render(model);
+      return false;
+    }
+    model.settingsMessage = `'${res.item.name}' 규칙을 저장했습니다.`;
+    syncModelFromStore();
+    view.render(model);
+    return true;
+  },
+
+  onApplyCustomRule(customId) {
+    store.applyCustomRule(model.settingsPlayerCount, customId);
+    model.settingsMessage = '';
+    syncModelFromStore();
+    view.render(model);
+  },
+
+  onDeleteCustomRule(customId) {
+    store.deleteCustomRule(customId);
+    model.settingsMessage = '';
+    syncModelFromStore();
+    view.render(model);
+  },
+
   onContinueGame() {
     animator.cancel();
     clearScheduledTurn();
@@ -354,13 +517,19 @@ const view = createView({
 
     model.isAnimating = false;
     model.showStart = false;
+    model.showSettings = false;
+    model.showGameMenu = false;
+    model.showRoundRules = false;
     model.autoPlay = false;
     model.pendingShakeCardId = null;
     model.viewingCapturedPlayer = null;
     model.confirmDialog = null;
     model.roundLevel = active.aiLevel;
+    model.roundPlayerCount = active.state.players.length;
+    model.roundRuleName = active.ruleName || '표준';
     model.gameState = active.state;
     model.lastTransfer = active.lastTransfer;
+    model.lastPayments = active.lastPayments ?? null;
     syncModelFromStore();
     syncLegalActions();
     view.showToast('');
@@ -410,11 +579,51 @@ const view = createView({
       model.pendingShakeCardId = null;
       model.viewingCapturedPlayer = null;
       model.confirmDialog = null;
+      model.showGameMenu = false;
+      model.showRoundRules = false;
       store.resetAllRecords();
       syncModelFromStore();
       view.showToast('');
       view.render(model);
     }
+  },
+
+  onOpenGameMenu() {
+    if (!model.gameState || model.showStart) return;
+    animator.cancel();
+    clearScheduledTurn();
+    model.isAnimating = false;
+    model.pendingShakeCardId = null;
+    model.viewingCapturedPlayer = null;
+    model.showRoundRules = false;
+    model.showGameMenu = true;
+    syncLegalActions();
+    view.render(model);
+  },
+
+  onCloseGameMenu() {
+    if (!model.showGameMenu) return;
+    model.showGameMenu = false;
+    view.render(model);
+    scheduleAutomatedTurnIfNeeded();
+  },
+
+  onOpenRoundRules() {
+    if (!model.gameState || model.showStart) return;
+    animator.cancel();
+    clearScheduledTurn();
+    model.isAnimating = false;
+    model.showGameMenu = false;
+    model.showRoundRules = true;
+    syncLegalActions();
+    view.render(model);
+  },
+
+  onCloseRoundRules() {
+    if (!model.showRoundRules) return;
+    model.showRoundRules = false;
+    view.render(model);
+    scheduleAutomatedTurnIfNeeded();
   },
 
   onOpenStartMenu() {
@@ -424,6 +633,8 @@ const view = createView({
     model.pendingShakeCardId = null;
     model.viewingCapturedPlayer = null;
     model.confirmDialog = null;
+    model.showGameMenu = false;
+    model.showRoundRules = false;
     model.showStart = true;
     syncModelFromStore();
     view.showToast('');
@@ -432,7 +643,7 @@ const view = createView({
 
   onOpenCapturedViewer(playerIdx) {
     if (model.showStart || model.isAnimating || !model.gameState) return;
-    if (playerIdx !== 0 && playerIdx !== 1) return;
+    if (playerIdx < 0 || playerIdx >= model.gameState.players.length) return;
     clearScheduledTurn();
     model.viewingCapturedPlayer = playerIdx;
     view.render(model);
@@ -449,6 +660,24 @@ const view = createView({
     if (model.confirmDialog !== null) {
       model.confirmDialog = null;
       view.render(model);
+      return;
+    }
+    if (model.showSettings) {
+      model.showSettings = false;
+      model.settingsMessage = '';
+      view.render(model);
+      return;
+    }
+    if (model.showRoundRules) {
+      model.showRoundRules = false;
+      view.render(model);
+      scheduleAutomatedTurnIfNeeded();
+      return;
+    }
+    if (model.showGameMenu) {
+      model.showGameMenu = false;
+      view.render(model);
+      scheduleAutomatedTurnIfNeeded();
       return;
     }
     if (model.viewingCapturedPlayer !== null) {
@@ -565,7 +794,8 @@ const view = createView({
     ) {
       return;
     }
-    if (decision !== 'go' && decision !== 'stop') return;
+    if (decision !== 'go' && decision !== 'stop' && decision !== 'nagari') return;
+    if (decision === 'nagari' && !state.rules?.nagariDeclare) return;
     executeAction({ type: decision });
   },
 
@@ -587,7 +817,7 @@ const view = createView({
   onNextRound() {
     if (model.isAnimating) return;
     if (!model.gameState || model.gameState.phase !== 'ended') return;
-    if (model.nyang[0] <= 0 || model.nyang[1] <= 0) return;
+    if (model.nyang.slice(0, model.roundPlayerCount).some((v) => v <= 0)) return;
     startNewRound();
   },
 
@@ -599,6 +829,8 @@ const view = createView({
     model.pendingShakeCardId = null;
     model.viewingCapturedPlayer = null;
     model.confirmDialog = null;
+    model.showGameMenu = false;
+    model.showRoundRules = false;
     model.gameState = null;
     model.myLegalActions = [];
     model.showStart = true;

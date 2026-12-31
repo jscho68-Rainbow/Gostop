@@ -101,10 +101,42 @@ export const DECK = Object.freeze([
   makeCard({ id: 'bonus-threepi', month: null, type: 'pi', piValue: 3, isBonus: true }),
 ]);
 
+export const EXTRA_BONUS_CARDS = Object.freeze([
+  makeCard({ id: 'bonus-4', month: null, type: 'pi', piValue: 2, isBonus: true }),
+  makeCard({ id: 'bonus-5', month: null, type: 'pi', piValue: 2, isBonus: true }),
+]);
+
+export const BASE_CARD_IDS = Object.freeze(DECK.slice(0, 48).map((c) => c.id));
 export const ALL_CARD_IDS = Object.freeze(DECK.map((c) => c.id));
+export const ALL_BONUS_CARD_IDS = Object.freeze([
+  'bonus-ssangpi-1',
+  'bonus-ssangpi-2',
+  'bonus-threepi',
+  'bonus-4',
+  'bonus-5',
+]);
+
+const DECK_IDS_BY_BONUS_COUNT = Object.freeze({
+  0: BASE_CARD_IDS,
+  2: Object.freeze([...BASE_CARD_IDS, 'bonus-ssangpi-1', 'bonus-ssangpi-2']),
+  3: ALL_CARD_IDS,
+  4: Object.freeze([...ALL_CARD_IDS, 'bonus-4']),
+  5: Object.freeze([...ALL_CARD_IDS, 'bonus-4', 'bonus-5']),
+});
+
+export function getDeckIds(bonusCards = 3) {
+  const ids = DECK_IDS_BY_BONUS_COUNT[bonusCards];
+  if (!ids) {
+    throw new Error(`Unsupported bonusCards count: ${String(bonusCards)}`);
+  }
+  return ids;
+}
 
 const cardsMap = Object.create(null);
 for (const card of DECK) {
+  cardsMap[card.id] = card;
+}
+for (const card of EXTRA_BONUS_CARDS) {
   cardsMap[card.id] = card;
 }
 export const CARDS_BY_ID = Object.freeze(cardsMap);
@@ -125,9 +157,9 @@ export function getCardMonth(id) {
   return getCard(id).month;
 }
 
-export function getRemainingCards(usedCardIds) {
+export function getRemainingCards(usedCardIds, bonusCards = 3) {
   const used = new Set(usedCardIds);
-  return ALL_CARD_IDS.filter((id) => !used.has(id));
+  return getDeckIds(bonusCards).filter((id) => !used.has(id));
 }
 
 function hashSeed(seed) {

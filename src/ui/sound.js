@@ -372,6 +372,57 @@ export function createSoundEngine({ initialEnabled = true } = {}) {
         });
         break;
 
+      case 'reward':
+        // 즉시 보상 (첫뻑, 첫 손패 피 등)
+        [659.25, 880, 1174.66].forEach((freq, idx) => {
+          playTone(audioCtx, {
+            type: 'triangle',
+            freq,
+            start: idx * 0.055,
+            duration: 0.14,
+            volume: 0.15,
+          });
+        });
+        break;
+
+      case 'teukpi':
+        // 특피 완성
+        [587.33, 783.99, 1046.5].forEach((freq, idx) => {
+          playTone(audioCtx, {
+            type: 'sine',
+            freq,
+            start: idx * 0.05,
+            duration: 0.16,
+            volume: 0.16,
+          });
+        });
+        break;
+
+      case 'baekhwajeom':
+        // 백화점 달성 (화려한 화음)
+        [523.25, 659.25, 783.99, 987.77, 1046.5].forEach((freq, idx) => {
+          playTone(audioCtx, {
+            type: 'triangle',
+            freq,
+            start: idx * 0.045,
+            duration: 0.18,
+            volume: 0.15,
+          });
+        });
+        break;
+
+      case 'nagari':
+        // 나가리 선언
+        playTone(audioCtx, { type: 'sine', freq: 440, endFreq: 349.23, duration: 0.16, volume: 0.14 });
+        playTone(audioCtx, {
+          type: 'sine',
+          freq: 329.63,
+          start: 0.12,
+          duration: 0.22,
+          volume: 0.13,
+        });
+        break;
+
       case 'win':
         // 승리 팡파레
         [
