@@ -1,0 +1,1090 @@
+import {
+  ALL_CARD_IDS,
+  createRng,
+  getCard,
+  getCardMonth,
+  isBonusCard,
+  shuffle,
+} from './cards.js';
+import { calculateSettlement, getBestBaseScore } from './scoring.js';
+
+function createEmptyPlayer(overrides = {}) {
+  return {
+    hand: overrides.hand ? overrides.hand.slice() : [],
+    captured: overrides.captured ? overrides.captured.slice() : [],
+    goCount: overrides.goCount ?? 0,
+    lastGoScore: overrides.lastGoScore ?? 0,
+    ppukCount: overrides.ppukCount ?? 0,
+    shakeCount: overrides.shakeCount ?? 0,
+    shakenMonths: overrides.shakenMonths ? overrides.shakenMonths.slice() : [],
+    bombCount: overrides.bombCount ?? 0,
+    freeFlipTurns: overrides.freeFlipTurns ?? 0,
+  };
+}
+
+function clonePendingTurn(pt) {
+  if (!pt) return null;
+  return {
+    kind: pt.kind,
+    handCard: pt.handCard,
+    bombCards: pt.bombCards ? pt.bombCards.slice() : [],
+    bombMonth: pt.bombMonth ?? null,
+    flippedCard: pt.flippedCard,
+    flippedBonusCards: pt.flippedBonusCards ? pt.flippedBonusCards.slice() : [],
+    choices: pt.choices.map((c) => ({
+      source: c.source,
+      cardId: c.cardId,
+      month: c.month,
+      options: c.options.slice(),
+    })),
+    chosen: { ...pt.chosen },
+  };
+}
+
+function cloneState(state) {
+  return {
+    seed: state.seed,
+    firstPlayer: state.firstPlayer,
+    currentPlayer: state.currentPlayer,
+    stakeMultiplier: state.stakeMultiplier,
+    pointValue: state.pointValue,
+    phase: state.phase,
+    turnNumber: state.turnNumber,
+    deck: state.deck.slice(),
+    table: state.table.map((pile) => ({
+      month: pile.month,
+      cards: pile.cards.slice(),
+      bonusCards: pile.bonusCards.slice(),
+      ppukOwner: pile.ppukOwner,
+    })),
+    players: state.players.map((p) => ({
+      hand: p.hand.slice(),
+      captured: p.captured.slice(),
+      goCount: p.goCount,
+      lastGoScore: p.lastGoScore,
+      ppukCount: p.ppukCount,
+      shakeCount: p.shakeCount,
+      shakenMonths: p.shakenMonths.slice(),
+      bombCount: p.bombCount,
+      freeFlipTurns: p.freeFlipTurns,
+    })),
+    pendingTurn: clonePendingTurn(state.pendingTurn),
+    result: state.result ? JSON.parse(JSON.stringify(state.result)) : null,
+  };
+}
+
+function hasRemainingAction(player) {
+  return player.hand.length > 0 || player.freeFlipTurns > 0;
+}
+
+function buildTablePilesFromCardIds(cardIds) {
+  const byMonth = new Map();
+  for (const id of cardIds) {
+    const card = getCard(id);
+    if (card.isBonus) {
+      throw new Error(`Bonus card cannot be placed directly as a standalone table pile: ${id}`);
+    }
+    let pile = byMonth.get(card.month);
+    if (!pile) {
+      pile = { month: card.month, cards: [], bonusCards: [], ppukOwner: null };
+      byMonth.set(card.month, pile);
+    }
+    pile.cards.push(id);
+  }
+  return Array.from(byMonth.values()).sort((a, b) => a.month - b.month);
+}
+
+function normalizeTableInput(tableInput) {
+  if (!tableInput || tableInput.length === 0) return [];
+  const looseCards = [];
+  const pilesByMonth = new Map();
+
+  for (const entry of tableInput) {
+    if (typeof entry === 'string') {
+      looseCards.push(entry);
+    } else if (entry && typeof entry === 'object') {
+      const month = entry.month ?? getCardMonth(entry.cards[0]);
+      if (pilesByMonth.has(month)) {
+        throw new Error(`Duplicate table pile for month ${month}`);
+      }
+      for (const id of entry.cards) getCard(id);
+      const bonusCards = entry.bonusCards ? entry.bonusCards.slice() : [];
+      for (const id of bonusCards) {
+        if (!isBonusCard(id)) {
+          throw new Error(`Non-bonus card in bonusCards: ${id}`);
+        }
+      }
+      pilesByMonth.set(month, {
+        month,
+        cards: entry.cards.slice(),
+        bonusCards,
+        ppukOwner: entry.ppukOwner ?? null,
+      });
+    } else {
+      throw new Error('Invalid table entry');
+    }
+  }
+
+  for (const id of looseCards) {
+    const card = getCard(id);
+    if (card.isBonus) {
+      throw new Error(`Bonus card cannot be placed directly on table: ${id}`);
+    }
+    let pile = pilesByMonth.get(card.month);
+    if (!pile) {
+      pile = { month: card.month, cards: [], bonusCards: [], ppukOwner: null };
+      pilesByMonth.set(card.month, pile);
+    }
+    pile.cards.push(id);
+  }
+
+  return Array.from(pilesByMonth.values()).sort((a, b) => a.month - b.month);
+}
+
+function findPileIndex(table, month) {
+  return table.findIndex((p) => p.month === month);
+}
+
+function findPile(table, month) {
+  return table.find((p) => p.month === month) || null;
+}
+
+function countMonthsInHand(hand) {
+  const counts = new Map();
+  for (const id of hand) {
+    const month = getCardMonth(id);
+    if (month !== null) {
+      counts.set(month, (counts.get(month) || 0) + 1);
+    }
+  }
+  return counts;
+}
+
+function findChongtongMonth(hand) {
+  const counts = countMonthsInHand(hand);
+  for (const [month, count] of counts.entries()) {
+    if (count === 4) return month;
+  }
+  return null;
+}
+
+function stealPi(victimCaptured, thiefCaptured, cardCount) {
+  let remaining = cardCount;
+  const stolen = [];
+  while (remaining > 0) {
+    let idx = victimCaptured.findIndex((id) => getCard(id).piValue === 1);
+    if (idx === -1) idx = victimCaptured.findIndex((id) => getCard(id).piValue === 2);
+    if (idx === -1) idx = victimCaptured.findIndex((id) => getCard(id).piValue === 3);
+    if (idx === -1) break;
+    const [cardId] = victimCaptured.splice(idx, 1);
+    thiefCaptured.push(cardId);
+    stolen.push(cardId);
+    remaining -= 1;
+  }
+  return stolen;
+}
+
+function performPiSteal(state, toPlayer, amount, reason, events) {
+  const fromPlayer = 1 - toPlayer;
+  const stolen = stealPi(
+    state.players[fromPlayer].captured,
+    state.players[toPlayer].captured,
+    amount,
+  );
+  if (stolen.length > 0) {
+    events.push({
+      type: 'stealPi',
+      reason,
+      from: fromPlayer,
+      to: toPlayer,
+      cards: stolen,
+    });
+  }
+  return stolen;
+}
+
+function drawFlipFromDeck(deck, player, events) {
+  const flippedBonusCards = [];
+  let flippedCard = null;
+  while (deck.length > 0) {
+    const drawn = deck.shift();
+    if (isBonusCard(drawn)) {
+      flippedBonusCards.push(drawn);
+      events.push({ type: 'flipBonus', player, cardId: drawn });
+    } else {
+      flippedCard = drawn;
+      events.push({ type: 'flipCard', player, cardId: drawn });
+      break;
+    }
+  }
+  return { flippedCard, flippedBonusCards };
+}
+
+function validateDeckList(deckIds) {
+  if (!Array.isArray(deckIds) || deckIds.length !== ALL_CARD_IDS.length) {
+    throw new Error(`initialDeck must contain exactly ${ALL_CARD_IDS.length} cards`);
+  }
+  const seen = new Set();
+  for (const id of deckIds) {
+    getCard(id);
+    if (seen.has(id)) {
+      throw new Error(`Duplicate card in initialDeck: ${id}`);
+    }
+    seen.add(id);
+  }
+}
+
+/**
+ * Creates a new 2-player Matgo game state.
+ * Optionally accepts `initialDeck` (51 card IDs) for deterministic deal tests.
+ */
+export function createGame({
+  seed = 1,
+  firstPlayer = 0,
+  stakeMultiplier = 1,
+  pointValue = 100,
+  initialDeck = null,
+} = {}) {
+  if (firstPlayer !== 0 && firstPlayer !== 1) {
+    throw new Error(`firstPlayer must be 0 or 1, got ${firstPlayer}`);
+  }
+  if (typeof stakeMultiplier !== 'number' || stakeMultiplier <= 0) {
+    throw new Error(`stakeMultiplier must be positive, got ${stakeMultiplier}`);
+  }
+  if (typeof pointValue !== 'number' || pointValue <= 0) {
+    throw new Error(`pointValue must be positive, got ${pointValue}`);
+  }
+  if (initialDeck !== null) {
+    validateDeckList(initialDeck);
+  }
+
+  const rng = createRng(seed);
+  let attempt = 0;
+
+  while (attempt < 1000) {
+    const orderedDeck =
+      attempt === 0 && initialDeck !== null
+        ? initialDeck.slice()
+        : shuffle(ALL_CARD_IDS, rng);
+    attempt += 1;
+
+    const players = [
+      createEmptyPlayer({ hand: orderedDeck.slice(0, 10) }),
+      createEmptyPlayer({ hand: orderedDeck.slice(10, 20) }),
+    ];
+    const tableQueue = orderedDeck.slice(20, 28);
+    const deck = orderedDeck.slice(28, 51);
+
+    // 바닥에 보너스패가 있으면 선이 가져가고 더미에서 바닥을 채운다(연속 가능, 피 뺏기 없음).
+    const resolvedTableCards = [];
+    while (tableQueue.length > 0) {
+      const cardId = tableQueue.shift();
+      if (isBonusCard(cardId)) {
+        players[firstPlayer].captured.push(cardId);
+        if (deck.length > 0) {
+          tableQueue.push(deck.shift());
+        }
+      } else {
+        resolvedTableCards.push(cardId);
+      }
+    }
+
+    const table = buildTablePilesFromCardIds(resolvedTableCards);
+
+    // 바닥에 같은 달 4장이 깔리면 다시 섞어 나눈다.
+    if (table.some((pile) => pile.cards.length === 4)) {
+      continue;
+    }
+
+    // 총통 확인: 둘 다 총통이면 다시 나눈다.
+    const p0Chong = findChongtongMonth(players[0].hand);
+    const p1Chong = findChongtongMonth(players[1].hand);
+    if (p0Chong !== null && p1Chong !== null) {
+      continue;
+    }
+
+    const state = {
+      seed,
+      firstPlayer,
+      currentPlayer: firstPlayer,
+      stakeMultiplier,
+      pointValue,
+      phase: 'play',
+      turnNumber: 1,
+      deck,
+      table,
+      players,
+      pendingTurn: null,
+      result: null,
+    };
+
+    if (p0Chong !== null || p1Chong !== null) {
+      const winner = p0Chong !== null ? 0 : 1;
+      const loser = 1 - winner;
+      state.phase = 'ended';
+      state.result = calculateSettlement({
+        winner,
+        loser,
+        winnerPlayer: state.players[winner],
+        loserPlayer: state.players[loser],
+        stakeMultiplier,
+        pointValue,
+        reason: 'chongtong',
+      });
+    }
+
+    return state;
+  }
+
+  throw new Error('Failed to deal a valid starting hand after 1000 attempts');
+}
+
+/**
+ * Creates a custom game state directly for deterministic tests.
+ * Accepts hands, table (card IDs or pile objects), deck, captured, and player/game metadata.
+ */
+export function createCustomState({
+  seed = 1,
+  firstPlayer = 0,
+  currentPlayer = firstPlayer,
+  stakeMultiplier = 1,
+  pointValue = 100,
+  phase = 'play',
+  turnNumber = 1,
+  hands = [[], []],
+  captured = [[], []],
+  table = [],
+  deck = [],
+  players = null,
+  pendingTurn = null,
+  result = null,
+} = {}) {
+  const playerObjs = [0, 1].map((idx) => {
+    const extra = players && players[idx] ? players[idx] : {};
+    return createEmptyPlayer({
+      ...extra,
+      hand: extra.hand ?? hands[idx] ?? [],
+      captured: extra.captured ?? captured[idx] ?? [],
+    });
+  });
+
+  // Validate all card IDs and ensure no duplicates
+  const seen = new Set();
+  const checkCard = (id) => {
+    getCard(id);
+    if (seen.has(id)) {
+      throw new Error(`Duplicate card in custom state: ${id}`);
+    }
+    seen.add(id);
+  };
+
+  for (const p of playerObjs) {
+    for (const id of p.hand) checkCard(id);
+    for (const id of p.captured) checkCard(id);
+  }
+  const normalizedTable = normalizeTableInput(table);
+  for (const pile of normalizedTable) {
+    for (const id of pile.cards) checkCard(id);
+    for (const id of pile.bonusCards) checkCard(id);
+  }
+  for (const id of deck) checkCard(id);
+
+  return {
+    seed,
+    firstPlayer,
+    currentPlayer,
+    stakeMultiplier,
+    pointValue,
+    phase,
+    turnNumber,
+    deck: deck.slice(),
+    table: normalizedTable,
+    players: playerObjs,
+    pendingTurn: clonePendingTurn(pendingTurn),
+    result: result ? JSON.parse(JSON.stringify(result)) : null,
+  };
+}
+
+/**
+ * Returns all legal actions for the given state.
+ */
+export function getLegalActions(state) {
+  if (state.phase === 'ended') {
+    return [];
+  }
+
+  if (state.phase === 'goStop') {
+    return [{ type: 'go' }, { type: 'stop' }];
+  }
+
+  if (state.phase === 'chooseMatch') {
+    const choice = state.pendingTurn?.choices?.[0];
+    if (!choice) return [];
+    return choice.options.map((cardId) => ({
+      type: 'chooseMatch',
+      cardId,
+    }));
+  }
+
+  if (state.phase === 'play') {
+    const player = state.players[state.currentPlayer];
+    const actions = [];
+
+    const monthCounts = countMonthsInHand(player.hand);
+    const shakableMonths = new Set();
+    const bombableMonths = [];
+
+    for (const [month, count] of monthCounts.entries()) {
+      if (count === 3) {
+        const pile = findPile(state.table, month);
+        const tableCount = pile ? pile.cards.length : 0;
+        if (tableCount === 0 && !player.shakenMonths.includes(month)) {
+          shakableMonths.add(month);
+        } else if (tableCount === 1) {
+          bombableMonths.push(month);
+        }
+      }
+    }
+
+    for (const cardId of player.hand) {
+      actions.push({ type: 'play', cardId });
+      const month = getCardMonth(cardId);
+      if (month !== null && shakableMonths.has(month)) {
+        actions.push({ type: 'play', cardId, shake: true });
+      }
+    }
+
+    bombableMonths.sort((a, b) => a - b);
+    for (const month of bombableMonths) {
+      actions.push({ type: 'bomb', month });
+    }
+
+    if (player.freeFlipTurns > 0) {
+      actions.push({ type: 'flip' });
+    }
+
+    return actions;
+  }
+
+  throw new Error(`Unknown phase: ${String(state.phase)}`);
+}
+
+function isActionLegal(state, action) {
+  if (!action || typeof action !== 'object') return false;
+  const legal = getLegalActions(state);
+  return legal.some((candidate) => {
+    if (candidate.type !== action.type) return false;
+    if (action.type === 'play') {
+      return candidate.cardId === action.cardId && Boolean(candidate.shake) === Boolean(action.shake);
+    }
+    if (action.type === 'bomb') {
+      return candidate.month === action.month;
+    }
+    if (action.type === 'chooseMatch') {
+      return candidate.cardId === action.cardId;
+    }
+    return true;
+  });
+}
+
+function resolveSingleCardAgainstTable(state, playerIndex, cardId, chosenTargetId, isLastTurn, events) {
+  const month = getCardMonth(cardId);
+  const pileIdx = findPileIndex(state.table, month);
+  const player = state.players[playerIndex];
+
+  if (pileIdx === -1) {
+    state.table.push({
+      month,
+      cards: [cardId],
+      bonusCards: [],
+      ppukOwner: null,
+    });
+    state.table.sort((a, b) => a.month - b.month);
+    events.push({ type: 'place', player: playerIndex, month, cardId });
+    return { capturedAny: false };
+  }
+
+  const pile = state.table[pileIdx];
+  const tableCount = pile.cards.length;
+
+  if (tableCount === 1) {
+    state.table.splice(pileIdx, 1);
+    const capturedCards = [cardId, ...pile.cards];
+    const bonusCards = pile.bonusCards.slice();
+    player.captured.push(...capturedCards, ...bonusCards);
+    events.push({
+      type: 'capture',
+      player: playerIndex,
+      month,
+      cards: capturedCards,
+      bonusCards,
+    });
+    return { capturedAny: true };
+  }
+
+  if (tableCount === 2) {
+    const targetIdx = pile.cards.indexOf(chosenTargetId);
+    if (targetIdx === -1) {
+      throw new Error(`Invalid match choice ${chosenTargetId} for month ${month}`);
+    }
+    pile.cards.splice(targetIdx, 1);
+    const capturedCards = [cardId, chosenTargetId];
+    player.captured.push(...capturedCards);
+    events.push({
+      type: 'capture',
+      player: playerIndex,
+      month,
+      cards: capturedCards,
+      bonusCards: [],
+    });
+    return { capturedAny: true };
+  }
+
+  if (tableCount === 3) {
+    state.table.splice(pileIdx, 1);
+    const capturedCards = [cardId, ...pile.cards];
+    const bonusCards = pile.bonusCards.slice();
+    player.captured.push(...capturedCards, ...bonusCards);
+    events.push({
+      type: 'capture',
+      player: playerIndex,
+      month,
+      cards: capturedCards,
+      bonusCards,
+    });
+    if (!isLastTurn) {
+      const isSelfPpuk = pile.ppukOwner === playerIndex;
+      const amount = isSelfPpuk ? 2 : 1;
+      const reason = isSelfPpuk ? 'selfPpuk' : 'ppukPile';
+      performPiSteal(state, playerIndex, amount, reason, events);
+    }
+    return { capturedAny: true };
+  }
+
+  throw new Error(`Invalid table pile size ${tableCount} for month ${month}`);
+}
+
+function advanceTurn(state, events) {
+  const current = state.currentPlayer;
+  const other = 1 - current;
+
+  if (hasRemainingAction(state.players[other])) {
+    state.currentPlayer = other;
+    state.phase = 'play';
+    state.turnNumber += 1;
+    return;
+  }
+
+  if (hasRemainingAction(state.players[current])) {
+    state.currentPlayer = current;
+    state.phase = 'play';
+    state.turnNumber += 1;
+    return;
+  }
+
+  // 양쪽 모두 더 낼 패가 없는데 스톱한 사람이 없으면 나가리
+  state.phase = 'ended';
+  state.result = {
+    winner: null,
+    loser: null,
+    reason: 'nagari',
+    autoStop: false,
+    baseScore: 0,
+    goCount: 0,
+    scoreBeforeMultipliers: 0,
+    breakdown: null,
+    loserBreakdown: null,
+    multipliers: [],
+    totalMultiplier: 1,
+    finalScore: 0,
+    pointValue: state.pointValue,
+    money: 0,
+    nextStakeMultiplier: state.stakeMultiplier * 2,
+  };
+  events.push({ type: 'gameEnded', result: state.result });
+}
+
+function finishTurnCheckGoStop(state, events) {
+  const playerIdx = state.currentPlayer;
+  const player = state.players[playerIdx];
+  const currentScore = getBestBaseScore(player.captured);
+
+  if (currentScore >= 7 && currentScore > player.lastGoScore) {
+    if (!hasRemainingAction(player)) {
+      // 고를 한 뒤에도 남은 턴(손패나 뒤집기 턴)이 없으면 선택 없이 스톱 처리
+      state.phase = 'ended';
+      state.result = calculateSettlement({
+        winner: playerIdx,
+        loser: 1 - playerIdx,
+        winnerPlayer: player,
+        loserPlayer: state.players[1 - playerIdx],
+        stakeMultiplier: state.stakeMultiplier,
+        pointValue: state.pointValue,
+        reason: 'stop',
+        autoStop: true,
+      });
+      events.push({ type: 'stop', player: playerIdx, auto: true });
+      events.push({ type: 'gameEnded', result: state.result });
+      return;
+    }
+
+    state.phase = 'goStop';
+    return;
+  }
+
+  advanceTurn(state, events);
+}
+
+function finalizePendingTurn(state, events) {
+  const pt = state.pendingTurn;
+  const playerIdx = state.currentPlayer;
+  const player = state.players[playerIdx];
+  const isLastTurn = !hasRemainingAction(player);
+
+  let capturedAny = false;
+
+  if (pt.kind === 'bomb') {
+    const pileIdx = findPileIndex(state.table, pt.bombMonth);
+    if (pileIdx === -1) {
+      throw new Error(`Expected table pile for bomb month ${pt.bombMonth}`);
+    }
+    const pile = state.table[pileIdx];
+    state.table.splice(pileIdx, 1);
+    const capturedCards = [...pt.bombCards, ...pile.cards];
+    const bonusCards = pile.bonusCards.slice();
+    player.captured.push(...capturedCards, ...bonusCards);
+    events.push({
+      type: 'capture',
+      player: playerIdx,
+      month: pt.bombMonth,
+      cards: capturedCards,
+      bonusCards,
+    });
+    capturedAny = true;
+
+    // 폭탄 피 1장 뺏기 (폭탄 후 뒤집기 턴 2번이 생기므로 마지막 턴이 아님)
+    if (!isLastTurn) {
+      performPiSteal(state, playerIdx, 1, 'bomb', events);
+    }
+
+    if (pt.flippedCard !== null) {
+      const res = resolveSingleCardAgainstTable(
+        state,
+        playerIdx,
+        pt.flippedCard,
+        pt.chosen.flip,
+        isLastTurn,
+        events,
+      );
+      if (res.capturedAny) capturedAny = true;
+    }
+
+    for (const bonusId of pt.flippedBonusCards) {
+      player.captured.push(bonusId);
+      performPiSteal(state, playerIdx, 1, 'bonusFlip', events);
+    }
+  } else if (pt.kind === 'flip') {
+    if (pt.flippedCard !== null) {
+      const res = resolveSingleCardAgainstTable(
+        state,
+        playerIdx,
+        pt.flippedCard,
+        pt.chosen.flip,
+        isLastTurn,
+        events,
+      );
+      if (res.capturedAny) capturedAny = true;
+    }
+
+    for (const bonusId of pt.flippedBonusCards) {
+      player.captured.push(bonusId);
+      performPiSteal(state, playerIdx, 1, 'bonusFlip', events);
+    }
+  } else if (pt.kind === 'play') {
+    const handCard = pt.handCard;
+    const flippedCard = pt.flippedCard;
+    const handMonth = getCardMonth(handCard);
+    const flipMonth = flippedCard !== null ? getCardMonth(flippedCard) : null;
+
+    if (flippedCard !== null && handMonth === flipMonth) {
+      const pileIdx = findPileIndex(state.table, handMonth);
+      const pile = pileIdx === -1 ? null : state.table[pileIdx];
+      const tableCount = pile ? pile.cards.length : 0;
+
+      if (tableCount === 0) {
+        // 쪽: 둘 다 먹고 피 1장 뺏기
+        const capturedCards = [handCard, flippedCard];
+        player.captured.push(...capturedCards);
+        events.push({ type: 'jjok', player: playerIdx, month: handMonth, cards: capturedCards });
+        capturedAny = true;
+        if (!isLastTurn) {
+          performPiSteal(state, playerIdx, 1, 'jjok', events);
+        }
+        for (const bonusId of pt.flippedBonusCards) {
+          player.captured.push(bonusId);
+          performPiSteal(state, playerIdx, 1, 'bonusFlip', events);
+        }
+      } else if (tableCount === 1) {
+        // 뻑: 3장 모두 + 뒤집은 보너스패가 바닥에 남고 뻑 주인 기록
+        pile.cards.push(handCard, flippedCard);
+        if (pt.flippedBonusCards.length > 0) {
+          pile.bonusCards.push(...pt.flippedBonusCards);
+        }
+        pile.ppukOwner = playerIdx;
+        player.ppukCount += 1;
+        events.push({
+          type: 'ppuk',
+          player: playerIdx,
+          month: handMonth,
+          cards: pile.cards.slice(),
+          bonusCards: pt.flippedBonusCards.slice(),
+          ppukCount: player.ppukCount,
+        });
+
+        state.pendingTurn = null;
+
+        // 3뻑: 즉시 승리, 7점
+        if (player.ppukCount >= 3) {
+          state.phase = 'ended';
+          state.result = calculateSettlement({
+            winner: playerIdx,
+            loser: 1 - playerIdx,
+            winnerPlayer: player,
+            loserPlayer: state.players[1 - playerIdx],
+            stakeMultiplier: state.stakeMultiplier,
+            pointValue: state.pointValue,
+            reason: 'threePpuk',
+          });
+          events.push({ type: 'gameEnded', result: state.result });
+          return;
+        }
+
+        // 뻑 턴은 먹은 패가 없으나 혹시라도 고/스톱 조건 확인 후 턴 넘김
+        finishTurnCheckGoStop(state, events);
+        return;
+      } else if (tableCount === 2) {
+        // 따닥: 4장 모두 먹고 피 1장 뺏기
+        state.table.splice(pileIdx, 1);
+        const capturedCards = [handCard, flippedCard, ...pile.cards];
+        const bonusCards = pile.bonusCards.slice();
+        player.captured.push(...capturedCards, ...bonusCards);
+        events.push({ type: 'tdadak', player: playerIdx, month: handMonth, cards: capturedCards });
+        capturedAny = true;
+        if (!isLastTurn) {
+          performPiSteal(state, playerIdx, 1, 'tdadak', events);
+        }
+        for (const bonusId of pt.flippedBonusCards) {
+          player.captured.push(bonusId);
+          performPiSteal(state, playerIdx, 1, 'bonusFlip', events);
+        }
+      } else {
+        throw new Error(`Impossible same-month tableCount ${tableCount} for month ${handMonth}`);
+      }
+    } else {
+      // 낸 패와 뒤집은 패가 다른 달 (또는 더미가 비어 뒤집은 패 없음)
+      const resH = resolveSingleCardAgainstTable(
+        state,
+        playerIdx,
+        handCard,
+        pt.chosen.hand,
+        isLastTurn,
+        events,
+      );
+      if (resH.capturedAny) capturedAny = true;
+
+      if (flippedCard !== null) {
+        const resF = resolveSingleCardAgainstTable(
+          state,
+          playerIdx,
+          flippedCard,
+          pt.chosen.flip,
+          isLastTurn,
+          events,
+        );
+        if (resF.capturedAny) capturedAny = true;
+      }
+
+      for (const bonusId of pt.flippedBonusCards) {
+        player.captured.push(bonusId);
+        performPiSteal(state, playerIdx, 1, 'bonusFlip', events);
+      }
+    }
+  }
+
+  state.pendingTurn = null;
+
+  // 싹쓸이: 턴이 끝났을 때 바닥이 비면 피 1장 뺏기 (마지막 턴 제외)
+  if (capturedAny && state.table.length === 0) {
+    events.push({ type: 'ssaksseuri', player: playerIdx });
+    if (!isLastTurn) {
+      performPiSteal(state, playerIdx, 1, 'ssaksseuri', events);
+    }
+  }
+
+  finishTurnCheckGoStop(state, events);
+}
+
+/**
+ * Pure state transition. Never mutates input `state`.
+ * Throws if `action` is illegal for the current state.
+ */
+export function applyAction(state, action) {
+  if (!isActionLegal(state, action)) {
+    throw new Error(
+      `Illegal action in phase "${state.phase}": ${JSON.stringify(action)}`,
+    );
+  }
+
+  const next = cloneState(state);
+  const events = [];
+  const playerIdx = next.currentPlayer;
+  const player = next.players[playerIdx];
+
+  if (action.type === 'play') {
+    const cardIdx = player.hand.indexOf(action.cardId);
+    player.hand.splice(cardIdx, 1);
+
+    // 손에서 보너스패를 낸 경우
+    if (isBonusCard(action.cardId)) {
+      player.captured.push(action.cardId);
+      const drawnCard = next.deck.length > 0 ? next.deck.shift() : null;
+      if (drawnCard !== null) {
+        player.hand.push(drawnCard);
+      }
+      events.push({
+        type: 'playBonus',
+        player: playerIdx,
+        cardId: action.cardId,
+        drawnCard,
+      });
+      performPiSteal(next, playerIdx, 1, 'bonusHand', events);
+
+      // 턴은 끝나지 않고 다시 낸다. 단, 더미가 비어 낼 패도 뒤집기 턴도 남지 않았다면 턴을 마친다.
+      if (!hasRemainingAction(player)) {
+        finishTurnCheckGoStop(next, events);
+      }
+      return { state: next, events };
+    }
+
+    // 흔들기 선언
+    const handMonth = getCardMonth(action.cardId);
+    if (action.shake) {
+      player.shakeCount += 1;
+      player.shakenMonths.push(handMonth);
+      events.push({ type: 'shake', player: playerIdx, month: handMonth });
+    }
+
+    events.push({ type: 'playCard', player: playerIdx, cardId: action.cardId });
+
+    // 더미에서 1장 뒤집기 (보너스패면 따로 두고 계속 뒤집기)
+    const { flippedCard, flippedBonusCards } = drawFlipFromDeck(
+      next.deck,
+      playerIdx,
+      events,
+    );
+
+    const flipMonth = flippedCard !== null ? getCardMonth(flippedCard) : null;
+    const choices = [];
+
+    // 낸 패와 뒤집은 패가 같은 달이면 쪽/뻑/따닥이므로 선택이 필요 없다.
+    if (flippedCard === null || handMonth !== flipMonth) {
+      const handPile = findPile(next.table, handMonth);
+      if (handPile && handPile.cards.length === 2) {
+        choices.push({
+          source: 'hand',
+          cardId: action.cardId,
+          month: handMonth,
+          options: handPile.cards.slice(),
+        });
+      }
+      if (flippedCard !== null) {
+        const flipPile = findPile(next.table, flipMonth);
+        if (flipPile && flipPile.cards.length === 2) {
+          choices.push({
+            source: 'flip',
+            cardId: flippedCard,
+            month: flipMonth,
+            options: flipPile.cards.slice(),
+          });
+        }
+      }
+    }
+
+    next.pendingTurn = {
+      kind: 'play',
+      handCard: action.cardId,
+      bombCards: [],
+      bombMonth: null,
+      flippedCard,
+      flippedBonusCards,
+      choices,
+      chosen: {},
+    };
+
+    if (choices.length > 0) {
+      next.phase = 'chooseMatch';
+      return { state: next, events };
+    }
+
+    finalizePendingTurn(next, events);
+    return { state: next, events };
+  }
+
+  if (action.type === 'bomb') {
+    const bombCards = [];
+    const remainingHand = [];
+    for (const id of player.hand) {
+      if (getCardMonth(id) === action.month) {
+        bombCards.push(id);
+      } else {
+        remainingHand.push(id);
+      }
+    }
+    player.hand = remainingHand;
+    player.bombCount += 1;
+    player.freeFlipTurns += 2;
+    events.push({
+      type: 'bomb',
+      player: playerIdx,
+      month: action.month,
+      cards: bombCards.slice(),
+    });
+
+    const { flippedCard, flippedBonusCards } = drawFlipFromDeck(
+      next.deck,
+      playerIdx,
+      events,
+    );
+
+    const choices = [];
+    if (flippedCard !== null) {
+      const flipMonth = getCardMonth(flippedCard);
+      const flipPile = findPile(next.table, flipMonth);
+      if (flipPile && flipPile.cards.length === 2) {
+        choices.push({
+          source: 'flip',
+          cardId: flippedCard,
+          month: flipMonth,
+          options: flipPile.cards.slice(),
+        });
+      }
+    }
+
+    next.pendingTurn = {
+      kind: 'bomb',
+      handCard: null,
+      bombCards,
+      bombMonth: action.month,
+      flippedCard,
+      flippedBonusCards,
+      choices,
+      chosen: {},
+    };
+
+    if (choices.length > 0) {
+      next.phase = 'chooseMatch';
+      return { state: next, events };
+    }
+
+    finalizePendingTurn(next, events);
+    return { state: next, events };
+  }
+
+  if (action.type === 'flip') {
+    player.freeFlipTurns -= 1;
+    events.push({ type: 'freeFlip', player: playerIdx });
+
+    const { flippedCard, flippedBonusCards } = drawFlipFromDeck(
+      next.deck,
+      playerIdx,
+      events,
+    );
+
+    const choices = [];
+    if (flippedCard !== null) {
+      const flipMonth = getCardMonth(flippedCard);
+      const flipPile = findPile(next.table, flipMonth);
+      if (flipPile && flipPile.cards.length === 2) {
+        choices.push({
+          source: 'flip',
+          cardId: flippedCard,
+          month: flipMonth,
+          options: flipPile.cards.slice(),
+        });
+      }
+    }
+
+    next.pendingTurn = {
+      kind: 'flip',
+      handCard: null,
+      bombCards: [],
+      bombMonth: null,
+      flippedCard,
+      flippedBonusCards,
+      choices,
+      chosen: {},
+    };
+
+    if (choices.length > 0) {
+      next.phase = 'chooseMatch';
+      return { state: next, events };
+    }
+
+    finalizePendingTurn(next, events);
+    return { state: next, events };
+  }
+
+  if (action.type === 'chooseMatch') {
+    const pt = next.pendingTurn;
+    const choice = pt.choices.shift();
+    pt.chosen[choice.source] = action.cardId;
+    events.push({
+      type: 'chooseMatch',
+      player: playerIdx,
+      source: choice.source,
+      cardId: choice.cardId,
+      chosenCardId: action.cardId,
+    });
+
+    if (pt.choices.length > 0) {
+      next.phase = 'chooseMatch';
+      return { state: next, events };
+    }
+
+    finalizePendingTurn(next, events);
+    return { state: next, events };
+  }
+
+  if (action.type === 'go') {
+    const score = getBestBaseScore(player.captured);
+    player.goCount += 1;
+    player.lastGoScore = score;
+    events.push({
+      type: 'go',
+      player: playerIdx,
+      goCount: player.goCount,
+      score,
+    });
+    advanceTurn(next, events);
+    return { state: next, events };
+  }
+
+  if (action.type === 'stop') {
+    next.phase = 'ended';
+    next.result = calculateSettlement({
+      winner: playerIdx,
+      loser: 1 - playerIdx,
+      winnerPlayer: player,
+      loserPlayer: next.players[1 - playerIdx],
+      stakeMultiplier: next.stakeMultiplier,
+      pointValue: next.pointValue,
+      reason: 'stop',
+      autoStop: false,
+    });
+    events.push({ type: 'stop', player: playerIdx, auto: false });
+    events.push({ type: 'gameEnded', result: next.result });
+    return { state: next, events };
+  }
+
+  throw new Error(`Unhandled action type: ${String(action.type)}`);
+}

@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#0d152b" />
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="icon" href="./icons/icon-192.png" />
+  <link rel="apple-touch-icon" href="./icons/icon-180.png" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-title" content="달빛 맞고" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>달빛 맞고</title>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- 상대 정보 -->
+    <header id="opp-info" class="info-bar info-bar--opp" aria-label="상대 정보"></header>
+
+    <!-- 상대 먹은 패 -->
+    <section id="opp-captured" class="captured-zone captured-zone--opp" data-open-captured="1" role="button" tabindex="0" aria-label="상대 먹은 패 크게 보기"></section>
+
+    <!-- 바닥 (방석 + 가운데 더미) -->
+    <main id="table-zone" class="table-zone" aria-label="바닥 패">
+      <div class="table-mat">
+        <div id="table-top" class="table-row table-row--top"></div>
+        <div class="table-row table-row--mid">
+          <div id="table-mid-left" class="table-side"></div>
+          <div id="table-deck" class="deck-area"></div>
+          <div id="table-mid-right" class="table-side"></div>
+        </div>
+        <div id="table-bottom" class="table-row table-row--bottom"></div>
+      </div>
+    </main>
+
+    <!-- 내 먹은 패 -->
+    <section id="my-captured" class="captured-zone captured-zone--me" data-open-captured="0" role="button" tabindex="0" aria-label="내 먹은 패 크게 보기"></section>
+
+    <!-- 내 정보 + 조작 버튼 -->
+    <section id="my-info" class="info-bar info-bar--me" aria-label="내 정보 및 조작"></section>
+
+    <!-- 내 손패 -->
+    <section id="my-hand" class="hand-zone" aria-label="내 손패"></section>
+
+    <!-- 연출 레이어 (날아가는 패 / 3D 뒤집기) -->
+    <div id="fx-layer" class="fx-layer" aria-hidden="true"></div>
+
+    <!-- 중앙 알림 -->
+    <div id="toast-layer" class="toast-layer" aria-live="polite"></div>
+
+    <!-- 특수 상황 큰 글씨 연출 레이어 -->
+    <div id="callout-layer" class="callout-layer" aria-live="assertive"></div>
+
+    <!-- 시작 화면 -->
+    <div id="start-overlay" class="start-overlay"></div>
+
+    <!-- 선택창 / 결과창 / 확인창 / 먹은 패 전체보기 모달 -->
+    <div id="modal-layer" class="modal-layer hidden" role="dialog" aria-modal="true"></div>
+  </div>
+
+  <script type="module" src="./src/ui/app.js"></script>
+  <script type="module" src="./src/ui/pwa.js"></script>
+</body>
+</html>
