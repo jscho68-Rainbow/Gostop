@@ -1025,74 +1025,34 @@ body {
   text-align: left;
 }
 
-.stats-balance-row {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  font-size: 11.5px;
-  font-weight: 700;
-  color: var(--gold-bright);
-  padding-bottom: 6px;
-  margin-bottom: 6px;
-  border-bottom: 1px solid rgba(235, 200, 110, 0.16);
-  gap: 6px;
-}
-
-.stats-highlights {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 6px;
-  margin-bottom: 7px;
+.stats-table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
   text-align: center;
-}
-
-.stats-hl-box {
-  background: rgba(255, 255, 255, 0.045);
-  border-radius: 8px;
-  padding: 4px 4px;
-}
-
-.stats-hl-label {
-  display: block;
-  font-size: 10px;
-  color: var(--text-sub);
-}
-
-.stats-hl-val {
-  display: block;
-  font-size: 12px;
-  font-weight: 800;
+  font-size: 11px;
   color: var(--text-main);
-  margin-top: 1px;
 }
 
-.stats-level-grid {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 5px;
-  text-align: center;
-}
-
-.stats-lv-cell {
-  background: rgba(255, 255, 255, 0.03);
-  border: 1px solid rgba(235, 200, 110, 0.14);
-  border-radius: 7px;
-  padding: 4px 3px;
-}
-
-.stats-lv-title {
-  display: block;
-  font-size: 10px;
-  font-weight: 700;
-  color: var(--gold);
-}
-
-.stats-lv-rec {
-  display: block;
-  font-size: 10.5px;
-  color: var(--text-main);
-  margin-top: 1px;
+.stats-table th,
+.stats-table td {
+  padding: 2.5px 1px;
   white-space: nowrap;
+}
+
+.stats-table thead th {
+  font-size: 12px;
+  color: var(--gold-bright);
+  border-bottom: 1px solid rgba(235, 200, 110, 0.16);
+}
+
+.stats-table tbody th,
+.stats-table thead th:first-child {
+  width: 58px;
+  text-align: left;
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--text-sub);
 }
 
 .level-picker {
@@ -1648,6 +1608,10 @@ body {
 }
 
 /* 결과창의 자동 버튼 */
+.result-menu-btn {
+  flex: 0 0 72px;
+}
+
 .result-auto-btn {
   flex: 0 0 96px;
   font-size: 14px;
@@ -1891,19 +1855,6 @@ body {
   align-items: center;
 }
 
-.stats-balance-row--3p {
-  flex-wrap: wrap;
-  justify-content: space-between;
-  font-size: 10.5px;
-  gap: 3px 6px;
-}
-
-.stats-mode-tag {
-  font-size: 10px;
-  font-weight: 700;
-  color: var(--text-sub);
-  margin-bottom: 4px;
-}
 
 .mode-picker {
   width: 100%;

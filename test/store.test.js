@@ -11,6 +11,7 @@ import {
   STORAGE_KEY,
   STORE_VERSION,
   createDefaultData,
+  validateSavedData,
   createStore,
   validateGameState,
 } from '../src/ui/store.js';
@@ -762,4 +763,15 @@ test('store manages per-player-count rule settings, presets, pointValue, and cus
   assert.equal(afterReset.pointValue, 500);
   assert.equal(afterReset.customRules.length, MAX_CUSTOM_RULES - 1);
   assert.equal(afterReset.ruleSettings[3].rules.danScore, 5);
+});
+
+test('사람별 성적: 옛 저장은 내 전적에서 옮기고, 3인 승자는 그 컴퓨터에게 기록한다', () => {
+  const data = createDefaultData();
+  delete data.stats.opponents;
+  data.stats.byPlayerCount[2][2] = { wins: 3, losses: 2, draws: 1 };
+  data.stats.byPlayerCount[3][1] = { wins: 4, losses: 5, draws: 0 };
+  const loaded = validateSavedData(data);
+  assert.deepEqual(loaded.stats.opponents[1][2], { wins: 2, losses: 3, draws: 1 });
+  assert.deepEqual(loaded.stats.opponents[2][3], { wins: 0, losses: 4, draws: 0 });
+  assert.deepEqual(validateSavedData(loaded).stats.opponents, loaded.stats.opponents);
 });

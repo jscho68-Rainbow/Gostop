@@ -44,6 +44,46 @@ function createEmptyByLevel() {
   };
 }
 
+function createEmptyPerson() {
+  const rec = () => ({ wins: 0, losses: 0, draws: 0 });
+  return { 2: rec(), 3: rec(), currentStreak: 0, bestStreak: 0, maxWinNyang: 0 };
+}
+
+function sumLevels(byLevel) {
+  const out = { wins: 0, losses: 0, draws: 0 };
+  for (const lv of [1, 2, 3]) {
+    for (const key of Object.keys(out)) out[key] += byLevel[lv][key];
+  }
+  return out;
+}
+
+/**
+ * 컴퓨터(1: 달토끼, 2: 별여우) 성적. 저장이 없던 옛 데이터는 내 전적에서 알 수 있는 것만 옮긴다.
+ * 2인은 내 전적의 반대이고, 3인은 누가 이겼는지 기록이 없어 승수는 0에서 시작한다.
+ */
+function normalizeOpponents(raw, byPlayerCount) {
+  const me2 = sumLevels(byPlayerCount[2]);
+  const me3 = sumLevels(byPlayerCount[3]);
+  const out = {};
+  for (const idx of [1, 2]) {
+    const person = createEmptyPerson();
+    if (idx === 1) person[2] = { wins: me2.losses, losses: me2.wins, draws: me2.draws };
+    person[3] = { wins: 0, losses: me3.wins, draws: me3.draws };
+    const saved = isPlainObject(raw) && isPlainObject(raw[idx]) ? raw[idx] : {};
+    for (const pc of [2, 3]) {
+      const rec = saved[pc];
+      if (isPlainObject(rec) && isNonNegInt(rec.wins) && isNonNegInt(rec.losses) && isNonNegInt(rec.draws)) {
+        person[pc] = { wins: rec.wins, losses: rec.losses, draws: rec.draws };
+      }
+    }
+    for (const key of ['currentStreak', 'bestStreak', 'maxWinNyang']) {
+      if (isNonNegInt(saved[key])) person[key] = saved[key];
+    }
+    out[idx] = person;
+  }
+  return out;
+}
+
 function createDefaultRuleConfig(playerCount) {
   return {
     presetId: 'standard',
@@ -77,6 +117,7 @@ export function createDefaultData() {
       currentStreak: 0,
       bestStreak: 0,
       maxWinNyang: 0,
+      opponents: { 1: createEmptyPerson(), 2: createEmptyPerson() },
     },
     activeGame: null,
     settledRoundIds: [],
@@ -463,6 +504,7 @@ export function validateSavedData(raw) {
       currentStreak: raw.stats.currentStreak,
       bestStreak: Math.max(raw.stats.bestStreak, raw.stats.currentStreak),
       maxWinNyang: Math.floor(raw.stats.maxWinNyang),
+      opponents: normalizeOpponents(raw.stats.opponents, byPlayerCount),
     },
     activeGame,
     settledRoundIds,
@@ -871,6 +913,21 @@ export function createStore(storage) {
       data.nyang[i] += actualPayments[i];
     }
 
+    for (let i = 1; i < playerCount; i += 1) {
+      const person = data.stats.opponents[i];
+      if (result.winner === i) {
+        person[playerCount].wins += 1;
+        person.currentStreak += 1;
+        person.bestStreak = Math.max(person.bestStreak, person.currentStreak);
+        person.maxWinNyang = Math.max(person.maxWinNyang, actualPayments[i]);
+      } else if (result.winner === null || result.winner === undefined) {
+        person[playerCount].draws += 1;
+      } else {
+        person[playerCount].losses += 1;
+        person.currentStreak = 0;
+      }
+    }
+
     let actualTransfer = 0;
     if (result.winner !== null && result.winner !== undefined) {
       actualTransfer = Math.max(0, actualPayments[result.winner]);
@@ -931,6 +988,13 @@ export function createStore(storage) {
       data.stats.byLevel[forfeitedLevel] = { ...levelStats };
     }
     data.stats.currentStreak = 0;
+    // 2인 판을 포기하면 달토끼의 1승이다. 3인 판은 이긴 사람이 없다.
+    if (forfeitedPlayerCount === 2) {
+      const person = data.stats.opponents[1];
+      person[2].wins += 1;
+      person.currentStreak += 1;
+      person.bestStreak = Math.max(person.bestStreak, person.currentStreak);
+    }
     recordSettledId(ag.roundId);
     data.activeGame = null;
     save();

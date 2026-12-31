@@ -747,30 +747,28 @@ export function createView(handlers) {
       .join('');
 
     const stats = appModel.stats;
-    const pcStats = stats.byPlayerCount?.[pc] || stats.byLevel;
-    const levelCells = levels
-      .map((lv) => {
-        const rec = pcStats[lv] || { wins: 0, losses: 0, draws: 0 };
-        return (
-          `<div class="stats-lv-cell">` +
-          `<span class="stats-lv-title">Lv.${lv} ${LEVEL_NAMES[lv]}</span>` +
-          `<span class="stats-lv-rec">${rec.wins}승 ${rec.losses}패 ${rec.draws}무</span>` +
-          `</div>`
-        );
-      })
-      .join('');
-
-    const balanceRowHtml =
-      pc === 3
-        ? `<div class="stats-balance-row stats-balance-row--3p">` +
-          `<span>나 ${formatNyang(appModel.nyang[0])}</span>` +
-          `<span>달토끼 ${formatNyang(appModel.nyang[1])}</span>` +
-          `<span>별여우 ${formatNyang(appModel.nyang[2])}</span>` +
-          `</div>`
-        : `<div class="stats-balance-row">` +
-          `<span>나 ${formatNyang(appModel.nyang[0])}</span>` +
-          `<span>달토끼 ${formatNyang(appModel.nyang[1])}</span>` +
-          `</div>`;
+    const myRecord = { wins: 0, losses: 0, draws: 0 };
+    for (const lv of levels) {
+      const rec = (stats.byPlayerCount?.[pc] || stats.byLevel)[lv];
+      for (const key of Object.keys(myRecord)) myRecord[key] += rec?.[key] || 0;
+    }
+    const people = [{ name: '나', record: myRecord, ...stats }];
+    for (let i = 1; i < pc; i += 1) {
+      const person = stats.opponents[i];
+      people.push({ name: getPlayerName(i), record: person[pc], ...person });
+    }
+    const row = (label, value) =>
+      `<tr><th scope="row">${label}</th>${people.map((p, i) => `<td>${value(p, i)}</td>`).join('')}</tr>`;
+    const statsTableHtml =
+      `<table class="stats-table">` +
+      `<thead><tr><th scope="col">${pc}인</th>${people.map((p) => `<th scope="col">${p.name}</th>`).join('')}</tr></thead>` +
+      `<tbody>` +
+      row('보유', (p, i) => formatNyang(appModel.nyang[i])) +
+      row('전적', (p) => `${p.record.wins}승 ${p.record.losses}패 ${p.record.draws}무`) +
+      row('연승', (p) => `${p.currentStreak}연승`) +
+      row('최고 연승', (p) => `${p.bestStreak}연승`) +
+      row('최고 획득', (p) => formatNyang(p.maxWinNyang)) +
+      `</tbody></table>`;
 
     const stakeNote =
       appModel.nextStakeMultiplier > 1
@@ -800,18 +798,9 @@ export function createView(handlers) {
       `<div class="start-top-bar">${speedButtonHtml(appModel.animSpeed, true)}${soundButtonHtml(appModel.soundEnabled, true)}</div>` +
       `<div class="start-inner">` +
       moonLogoSvg() +
-      `<h1 class="start-title">달빛 맞고</h1>` +
-      `<p class="start-sub">밤하늘 아래 컴퓨터와 겨루는 ${pc === 3 ? '3인 고스톱' : '한 판 맞고'}</p>` +
-      `<div class="stats-card">` +
-      balanceRowHtml +
-      `<div class="stats-highlights">` +
-      `<div class="stats-hl-box"><span class="stats-hl-label">현재 연승</span><span class="stats-hl-val">${stats.currentStreak}연승</span></div>` +
-      `<div class="stats-hl-box"><span class="stats-hl-label">최고 연승</span><span class="stats-hl-val">${stats.bestStreak}연승</span></div>` +
-      `<div class="stats-hl-box"><span class="stats-hl-label">최고 획득</span><span class="stats-hl-val">${formatNyang(stats.maxWinNyang)}</span></div>` +
-      `</div>` +
-      `<div class="stats-mode-tag">${pc}인 전적</div>` +
-      `<div class="stats-level-grid">${levelCells}</div>` +
-      `</div>` +
+      `<h1 class="start-title">달빛 화투</h1>` +
+      `<p class="start-sub">밤하늘 아래 컴퓨터와 겨루는 ${pc === 3 ? '3인 고스톱' : '2인 맞고'}</p>` +
+      `<div class="stats-card">${statsTableHtml}</div>` +
       `<div class="mode-picker">` +
       `<div class="level-picker-label">인원 선택</div>` +
       `<div class="mode-options">` +
@@ -1782,7 +1771,8 @@ export function createView(handlers) {
     const buttonHtml = isBankrupt
       ? `<button type="button" class="btn-primary" data-reset-match="1">처음부터</button>`
       : `<button type="button" class="ctrl-btn ctrl-btn--auto result-auto-btn${appModel.autoPlay ? ' is-on' : ''}" data-toggle-auto="1" aria-pressed="${appModel.autoPlay}">${autoLabel(appModel.autoPlay)}</button>` +
-        `<button type="button" class="btn-primary" data-next-round="1">다음 판</button>`;
+        `<button type="button" class="btn-primary" data-next-round="1">다음 판</button>` +
+        `<button type="button" class="btn-secondary result-menu-btn" data-go-start-menu="1">메뉴</button>`;
 
     el.modalLayer.classList.remove('hidden');
     el.modalLayer.innerHTML =

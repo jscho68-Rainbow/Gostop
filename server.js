@@ -123,5 +123,5 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, HOST, () => {
-  console.log(`달빛 맞고 서버 실행 중: http://${HOST}:${PORT}`);
+  console.log(`달빛 화투 서버 실행 중: http://${HOST}:${PORT}`);
 });
