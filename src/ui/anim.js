@@ -2,6 +2,7 @@ import { getCard } from '../cards.js';
 import { cardBackSvg, cardSvg } from './art.js';
 
 export const FAST_SPEED_SCALE = 0.45;
+export const SPEED_SCALES = Object.freeze({ slow: 1.8, normal: 1, fast: FAST_SPEED_SCALE });
 export const NORMAL_TURN_MAX_MS = 2400;
 export const SPECIAL_TURN_MAX_MS = 4000;
 export const DEAL_MAX_MS = 1000;
@@ -36,12 +37,12 @@ const SPECIAL_EVENT_TYPES = new Set([
 ]);
 
 export function normalizeSpeed(speed) {
-  return speed === 'fast' ? 'fast' : 'normal';
+  return Object.hasOwn(SPEED_SCALES, speed) ? speed : 'normal';
 }
 
 export function getTurnCapMs(isSpecial, speed = 'normal') {
   const base = isSpecial ? SPECIAL_TURN_MAX_MS : NORMAL_TURN_MAX_MS;
-  return normalizeSpeed(speed) === 'fast' ? Math.round(base * FAST_SPEED_SCALE) : base;
+  return Math.round(base * SPEED_SCALES[normalizeSpeed(speed)]);
 }
 
 function getCardCaptureGroup(cardId) {
@@ -100,14 +101,13 @@ function applySpeedScaling(steps, isSpecial, speed) {
   const normalCapMs = isSpecial ? SPECIAL_TURN_MAX_MS : NORMAL_TURN_MAX_MS;
   let totalDurationMs = scaleStepsToCap(steps, normalCapMs);
 
-  if (normalizedSpeed === 'fast' && totalDurationMs > 0) {
-    const fastCapMs = getTurnCapMs(isSpecial, 'fast');
+  if (normalizedSpeed !== 'normal' && totalDurationMs > 0) {
     for (const step of steps) {
       if (step.durationMs > 0) {
-        step.durationMs = Math.max(15, Math.round(step.durationMs * FAST_SPEED_SCALE));
+        step.durationMs = Math.max(15, Math.round(step.durationMs * SPEED_SCALES[normalizedSpeed]));
       }
     }
-    totalDurationMs = scaleStepsToCap(steps, fastCapMs);
+    totalDurationMs = scaleStepsToCap(steps, getTurnCapMs(isSpecial, normalizedSpeed));
   }
 
   return totalDurationMs;
@@ -692,7 +692,7 @@ export function buildAnimationPlan(events, { reducedMotion = false, speed = 'nor
 
 /**
  * Pure function: builds the short dealing animation plan (<= 1000ms).
- * Omitted when reducedMotion is true. Supports `speed: 'normal' | 'fast'`.
+ * Omitted when reducedMotion is true. Supports `speed: 'slow' | 'normal' | 'fast'`.
  */
 export function buildDealPlan({ reducedMotion = false, speed = 'normal' } = {}) {
   const normalizedSpeed = normalizeSpeed(speed);
@@ -714,13 +714,13 @@ export function buildDealPlan({ reducedMotion = false, speed = 'normal' } = {}) 
     { type: 'dealBurst', target: 'table', count: 4, sound: 'deal', durationMs: 110 },
   ];
 
-  if (normalizedSpeed === 'fast') {
+  if (normalizedSpeed !== 'normal') {
     for (const step of steps) {
-      step.durationMs = Math.max(20, Math.round(step.durationMs * FAST_SPEED_SCALE));
+      step.durationMs = Math.max(20, Math.round(step.durationMs * SPEED_SCALES[normalizedSpeed]));
     }
   }
 
-  const capMs = normalizedSpeed === 'fast' ? Math.round(DEAL_MAX_MS * FAST_SPEED_SCALE) : DEAL_MAX_MS;
+  const capMs = Math.round(DEAL_MAX_MS * SPEED_SCALES[normalizedSpeed]);
   const totalDurationMs = scaleStepsToCap(steps, capMs);
   return {
     steps,
@@ -741,16 +741,9 @@ export function createAnimator({ appEl, fxLayerEl, calloutLayerEl, sound }) {
   let activeAnimations = new Set();
   let activeResolve = null;
 
+  // 휴대폰의 '동작 줄이기'(절전 모드 포함)가 켜져 있어도 패 이동은 보여 준다. 속도는 게임 안에서 고른다.
   function isReducedMotion() {
-    try {
-      return (
-        typeof window !== 'undefined' &&
-        typeof window.matchMedia === 'function' &&
-        window.matchMedia('(prefers-reduced-motion: reduce)').matches
-      );
-    } catch {
-      return false;
-    }
+    return false;
   }
 
   function isTabHidden() {
@@ -1043,7 +1036,7 @@ export function createAnimator({ appEl, fxLayerEl, calloutLayerEl, sound }) {
 
   function spawnImpactRing(at, { strong = false, speed = 'normal' } = {}) {
     if (!fxLayerEl || !at) return;
-    const scale = speed === 'fast' ? FAST_SPEED_SCALE : 1;
+    const scale = SPEED_SCALES[normalizeSpeed(speed)];
     const size = strong ? 54 : 40;
     const dur = Math.max(100, Math.round((strong ? 280 : 210) * scale));
     const el = document.createElement('div');
@@ -1070,7 +1063,7 @@ export function createAnimator({ appEl, fxLayerEl, calloutLayerEl, sound }) {
 
   function spawnMatchFlash(at, { speed = 'normal' } = {}) {
     if (!fxLayerEl || !at) return;
-    const scale = speed === 'fast' ? FAST_SPEED_SCALE : 1;
+    const scale = SPEED_SCALES[normalizeSpeed(speed)];
     const size = 76;
     const dur = Math.max(110, Math.round(270 * scale));
     const el = document.createElement('div');
@@ -1098,7 +1091,7 @@ export function createAnimator({ appEl, fxLayerEl, calloutLayerEl, sound }) {
 
   function spawnBombBurst(at, { speed = 'normal' } = {}) {
     if (!fxLayerEl || !at) return;
-    const scale = speed === 'fast' ? FAST_SPEED_SCALE : 1;
+    const scale = SPEED_SCALES[normalizeSpeed(speed)];
     const dur = Math.max(160, Math.round(420 * scale));
 
     const flash = document.createElement('div');

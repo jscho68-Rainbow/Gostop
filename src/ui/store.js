@@ -5,7 +5,7 @@ export const STORE_VERSION = 1;
 export const STARTING_NYANG = 100000;
 
 const VALID_LEVELS = new Set([1, 2, 3]);
-const VALID_SPEEDS = new Set(['normal', 'fast']);
+const VALID_SPEEDS = new Set(['slow', 'normal', 'fast']);
 const VALID_PHASES = new Set(['play', 'chooseMatch', 'goStop', 'ended']);
 const VALID_PENDING_KINDS = new Set(['play', 'bomb', 'flip']);
 const MAX_SETTLED_IDS = 30;

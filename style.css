@@ -1621,22 +1621,6 @@ body {
   }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .app-shell.is-shaking,
-  .callout-banner,
-  .toast-banner,
-  .hand-card-btn.is-match:not(:disabled) {
-    animation: none !important;
-  }
-  .hand-card-btn,
-  .ctrl-btn,
-  .match-option-btn,
-  .level-btn,
-  .table-pile-card {
-    transition: none !important;
-  }
-}
-
 /* 그림 파일(103×168)을 다른 패와 같은 비율로 맞춘다 */
 img.hwatu-svg {
   aspect-ratio: 80 / 124;

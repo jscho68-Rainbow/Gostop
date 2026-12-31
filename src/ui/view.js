@@ -245,20 +245,18 @@ function soundButtonHtml(enabled, verbose = false) {
   );
 }
 
+const SPEED_LABELS = { slow: '느림', normal: '보통', fast: '빠름' };
+
+function speedTitle(speed) {
+  return `연출 속도: ${SPEED_LABELS[speed]} (눌러서 변경)`;
+}
+
 function speedButtonHtml(speed, verbose = false) {
-  const isFast = speed === 'fast';
-  const fastClass = isFast ? ' is-fast' : '';
-  const label = verbose
-    ? isFast
-      ? '속도 빠름'
-      : '속도 보통'
-    : isFast
-      ? '빠름'
-      : '보통';
+  const activeClass = speed === 'normal' ? '' : ' is-fast';
+  const label = verbose ? `속도 ${SPEED_LABELS[speed]}` : SPEED_LABELS[speed];
   return (
-    `<button type="button" class="ctrl-btn ctrl-btn--speed${fastClass}" data-toggle-speed="1" ` +
-    `aria-pressed="${isFast}" aria-label="${isFast ? '연출 속도 보통으로 변경' : '연출 속도 빠름으로 변경'}" title="${isFast ? '연출 속도: 빠름' : '연출 속도: 보통'}">` +
-    `${label}</button>`
+    `<button type="button" class="ctrl-btn ctrl-btn--speed${activeClass}" data-toggle-speed="1" ` +
+    `aria-label="${speedTitle(speed)}" title="${speedTitle(speed)}">${label}</button>`
   );
 }
 
@@ -473,22 +471,11 @@ export function createView(handlers) {
   }
 
   function updateSpeedButtons(speed) {
-    const isFast = speed === 'fast';
-    const startBtn = el.startOverlay.querySelector('[data-toggle-speed]');
-    if (startBtn) {
-      startBtn.classList.toggle('is-fast', isFast);
-      startBtn.setAttribute('aria-pressed', String(isFast));
-      startBtn.setAttribute('aria-label', isFast ? '연출 속도 보통으로 변경' : '연출 속도 빠름으로 변경');
-      startBtn.title = isFast ? '연출 속도: 빠름' : '연출 속도: 보통';
-      startBtn.textContent = isFast ? '속도 빠름' : '속도 보통';
-    }
-    const gameBtn = el.oppInfo.querySelector('[data-toggle-speed]');
-    if (gameBtn) {
-      gameBtn.classList.toggle('is-fast', isFast);
-      gameBtn.setAttribute('aria-pressed', String(isFast));
-      gameBtn.setAttribute('aria-label', isFast ? '연출 속도 보통으로 변경' : '연출 속도 빠름으로 변경');
-      gameBtn.title = isFast ? '연출 속도: 빠름' : '연출 속도: 보통';
-      gameBtn.textContent = isFast ? '빠름' : '보통';
+    for (const btn of el.app.querySelectorAll('[data-toggle-speed]')) {
+      btn.classList.toggle('is-fast', speed !== 'normal');
+      btn.setAttribute('aria-label', speedTitle(speed));
+      btn.title = speedTitle(speed);
+      btn.textContent = el.startOverlay.contains(btn) ? `속도 ${SPEED_LABELS[speed]}` : SPEED_LABELS[speed];
     }
   }
 

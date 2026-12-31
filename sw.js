@@ -1,5 +1,5 @@
 // tools/build.mjs 가 sw.js 로 만든다. sw.js 를 직접 고치지 않는다.
-const CACHE = 'dalbit-matgo-9b68d06bac';
+const CACHE = 'dalbit-matgo-b844e1699e';
 const FILES = [
   "./",
   "./index.html",

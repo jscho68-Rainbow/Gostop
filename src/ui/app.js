@@ -4,7 +4,7 @@ import { getCard } from '../cards.js';
 import { createView } from './view.js';
 import { createStore } from './store.js';
 import { createSoundEngine } from './sound.js';
-import { FAST_SPEED_SCALE, buildAnimationPlan, createAnimator } from './anim.js';
+import { SPEED_SCALES, buildAnimationPlan, createAnimator } from './anim.js';
 
 const POINT_VALUE = 100;
 const OPPONENT_DELAY_MS = 450;
@@ -137,7 +137,7 @@ function scheduleAutomatedTurnIfNeeded() {
 
   const baseDelay = isOpponentTurn ? OPPONENT_DELAY_MS : AUTO_PLAYER_DELAY_MS;
   const delay =
-    model.animSpeed === 'fast' ? Math.round(baseDelay * FAST_SPEED_SCALE) : baseDelay;
+    Math.round(baseDelay * SPEED_SCALES[model.animSpeed]);
   aiTimerId = setTimeout(() => {
     aiTimerId = null;
     runAutomatedStep();
@@ -332,7 +332,7 @@ const view = createView({
   },
 
   onToggleSpeed() {
-    const next = model.animSpeed === 'fast' ? 'normal' : 'fast';
+    const next = { normal: 'slow', slow: 'fast', fast: 'normal' }[model.animSpeed];
     store.setAnimSpeed(next);
     syncModelFromStore();
     if (model.isAnimating) {
